@@ -1,0 +1,202 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>IKONS Christmas 2026 — tree viewer</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #0b0806; color: #f3e7d3; font: 14px/1.4 system-ui, sans-serif; }
+  canvas { display: block; }
+  #ui { position: fixed; left: 16px; bottom: 16px; display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  button { font: inherit; color: inherit; background: #2a1b12; border: 1px solid #6b4a2c; border-radius: 6px; padding: 8px 12px; cursor: pointer; }
+  button:hover { background: #3a2517; }
+  button:focus-visible { outline: 2px solid #e9b65c; outline-offset: 2px; }
+  #stats { position: fixed; left: 16px; top: 16px; font-variant-numeric: tabular-nums; opacity: .85; }
+  #tip { position: fixed; pointer-events: none; padding: 4px 8px; background: #000c; border-radius: 4px; display: none; }
+</style>
+</head>
+<body>
+<div id="stats">loading…</div>
+<div id="tip"></div>
+<div id="ui">
+  <button id="add1">Add a wish</button>
+  <button id="add50">Add 50</button>
+  <button id="fill">Fill tree</button>
+  <button id="clear">Clear</button>
+  <button id="bg">Studio / Cabin</button>
+</div>
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+} }
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+
+// ?bare -> the website build (no curated baubles, every ornament is a wish)
+const DIST = new URLSearchParams(location.search).has('bare') ? '../site/public/models/' : '../dist/';
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.toneMapping = THREE.AgXToneMapping;
+renderer.toneMappingExposure = 1.0;
+renderer.info.autoReset = false; // composer runs several passes; count the whole frame
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+const pmrem = new THREE.PMREMGenerator(renderer);
+scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+scene.environmentIntensity = 0.45;
+
+const camera = new THREE.PerspectiveCamera(38, innerWidth / innerHeight, 0.05, 50);
+camera.position.set(1.6, 1.5, 4.4);
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.target.set(0, 1.35, 0);
+controls.enableDamping = true;
+controls.minDistance = 0.35;
+controls.maxDistance = 9;
+
+const key = new THREE.DirectionalLight(0xffc48a, 2.2); key.position.set(3, 2.2, 1.5);
+const rim = new THREE.DirectionalLight(0x9fb6ff, 1.2); rim.position.set(-2.5, 2.5, -2.5);
+const fill = new THREE.HemisphereLight(0xffe2c4, 0x1a0f08, 0.5);
+scene.add(key, rim, fill);
+
+const composer = new EffectComposer(renderer);
+composer.addPass(new RenderPass(scene, camera));
+const bloom = new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), 0.32, 0.18, 1.0);
+if (new URLSearchParams(location.search).get('bloom') !== '0') composer.addPass(bloom);
+composer.addPass(new OutputPass());
+
+let cabin = true;
+const setBg = () => { scene.background = new THREE.Color(cabin ? 0x0b0806 : 0x3a3a3c); key.intensity = cabin ? 2.2 : 3.0; };
+setBg();
+
+const gltf = new GLTFLoader();
+const [treeG, wishG, slotsJson] = await Promise.all([
+  gltf.loadAsync(DIST + 'ikons_christmas_tree.glb'),
+  gltf.loadAsync(DIST + 'ikons_wish_ornaments.glb'),
+  fetch(DIST + 'ikons_tree_ornament_positions.json').then(r => r.json()),
+]);
+scene.add(treeG.scene);
+const treeRoot = treeG.scene.getObjectByName('IKONS_ChristmasTree');
+
+// alpha-tested needle cards: smoother edges with MSAA
+treeG.scene.traverse(o => {
+  if (o.isMesh && o.material.alphaTest > 0) o.material.alphaToCoverage = true;
+});
+
+// ---- wish ornaments: one InstancedMesh per variant (+ shared caps/threads), capacity = slot count
+const slots = slotsJson.slots;
+const R0 = slotsJson.templateRadius;
+const mk = (geo, mat) => { const m = new THREE.InstancedMesh(geo, mat, slots.length); m.count = 0; m.frustumCulled = false; treeRoot.add(m); return m; };
+const capSrc = wishG.scene.getObjectByName('WishCap');
+const iCap = mk(capSrc.geometry, capSrc.material);
+const threadGeo = new THREE.CylinderGeometry(0.00045, 0.00045, 1, 4).translate(0, -0.5, 0);
+const iThread = mk(threadGeo, capSrc.material);
+// a variant may hold several primitives (e.g. house: walls, snow roof, lit windows): one InstancedMesh each
+const variants = slotsJson.variants.map(v => {
+  const meshes = [];
+  wishG.scene.getObjectByName('Wish_' + v.name).traverse(o => { if (o.isMesh) meshes.push(mk(o.geometry, o.material)); });
+  return { ...v, meshes, used: 0 };
+});
+const famUsed = {};
+const placed = [];  // wish index -> { v, k } (variant, index inside that variant's InstancedMeshes)
+
+const M = new THREE.Matrix4(), Q = new THREE.Quaternion(), P = new THREE.Vector3(), S = new THREE.Vector3();
+const Y = new THREE.Vector3(0, 1, 0), ZERO = new THREE.Matrix4().makeScale(0, 0, 0);
+function pickVariant(i, s) {
+  // variety: least-used shape family (by weight), then least-used colourway; long pieces only where they fit
+  const fit = variants.filter(v => v.tail <= s.t);
+  const score = v => ((famUsed[v.family] || 0) + 1) / v.w;
+  const best = Math.min(...fit.map(score));
+  const fams = [...new Set(fit.filter(v => score(v) === best).map(v => v.family))];
+  const fam = fams[(i * 7 + 3) % fams.length];
+  const inFam = fit.filter(v => v.family === fam);
+  const min = Math.min(...inFam.map(v => v.used));
+  const pool = inFam.filter(v => v.used === min);
+  return pool[(i * 5 + 1) % pool.length];
+}
+function addWish() {
+  const i = placed.length;
+  if (i >= slots.length) return false;
+  const s = slots[i], v = pickVariant(i, s);
+  famUsed[v.family] = (famUsed[v.family] || 0) + 1;
+  // flat pieces turn their face away from the trunk (with a little wobble); round ones keep the slot's yaw
+  if (v.face) Q.setFromAxisAngle(Y, Math.atan2(s.c[0], s.c[2]) + (((i * 0.618) % 1) - 0.5) * 0.6);
+  else Q.fromArray(s.q);
+  S.setScalar(s.r / R0);
+  if (v.clip) P.fromArray(s.c);              // clip-on: sits in the pocket, no cap or thread
+  else P.fromArray(s.p).y -= s.drop;
+  M.compose(P, Q, S);
+  const k = v.used++;
+  for (const m of v.meshes) { m.setMatrixAt(k, M); m.count = v.used; m.instanceMatrix.needsUpdate = true; }
+  if (v.clip) { iCap.setMatrixAt(i, ZERO); iThread.setMatrixAt(i, ZERO); }
+  else {
+    iCap.setMatrixAt(i, M);
+    M.compose(P.fromArray(s.p), new THREE.Quaternion(), S.set(1, s.drop, 1));
+    iThread.setMatrixAt(i, M);
+  }
+  for (const m of [iCap, iThread]) { m.count = i + 1; m.instanceMatrix.needsUpdate = true; }
+  placed.push({ v, k });
+  return true;
+}
+const btn = (id, f) => document.getElementById(id).onclick = () => { f(); updateStats(); };
+btn('add1', addWish);
+btn('add50', () => { for (let k = 0; k < 50; k++) addWish(); });
+btn('fill', () => { while (addWish()); });
+btn('clear', () => { for (const m of [iCap, iThread, ...variants.flatMap(v => v.meshes)]) m.count = 0; variants.forEach(v => v.used = 0); for (const f in famUsed) delete famUsed[f]; placed.length = 0; });
+btn('bg', () => { cabin = !cabin; setBg(); });
+
+// ---- picking: instanceId == slot index == wish id
+const ray = new THREE.Raycaster(), ndc = new THREE.Vector2(), tip = document.getElementById('tip');
+addEventListener('pointermove', e => {
+  ndc.set(e.clientX / innerWidth * 2 - 1, -e.clientY / innerHeight * 2 + 1);
+  ray.setFromCamera(ndc, camera);
+  const hit = ray.intersectObjects(variants.flatMap(v => v.meshes), false)[0];
+  const id = hit && placed.findIndex(p => p.v.meshes.includes(hit.object) && p.k === hit.instanceId);
+  tip.style.display = hit ? 'block' : 'none';
+  if (hit) { tip.textContent = `Wish #${id} · ${placed[id].v.name.replace('_', ' ')}`; tip.style.left = e.clientX + 12 + 'px'; tip.style.top = e.clientY + 12 + 'px'; }
+});
+
+const statsEl = document.getElementById('stats');
+function sceneTris() {
+  let t = 0;
+  scene.traverse(o => {
+    if (!o.isMesh || !o.visible) return;
+    const g = o.geometry, n = (g.index ? g.index.count : g.attributes.position.count) / 3;
+    t += n * (o.isInstancedMesh ? o.count : 1);
+  });
+  return t;
+}
+function updateStats() {
+  statsEl.textContent = `wishes ${placed.length}/${slots.length} · ${(sceneTris() / 1000).toFixed(0)}k tris · ${renderer.info.render.calls} draw calls`;
+}
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight); composer.setSize(innerWidth, innerHeight);
+});
+let frames = 0;
+renderer.setAnimationLoop(() => {
+  controls.update();
+  renderer.info.reset();
+  composer.render();
+  if (++frames % 30 === 0) updateStats();
+});
+// ?wishes=N pre-fills N wishes, ?bg=studio starts in studio (handy for screenshots / QA)
+const qs = new URLSearchParams(location.search);
+for (let k = 0; k < +(qs.get('wishes') || 0); k++) addWish();
+if (qs.get('bg') === 'studio') { cabin = false; setBg(); }
+if (qs.get('cam')) camera.position.fromArray(qs.get('cam').split(',').map(Number));
+if (qs.get('target')) controls.target.fromArray(qs.get('target').split(',').map(Number));
+setTimeout(() => { updateStats(); document.title = statsEl.textContent; }, 1500);
+</script>
+</body>
+</html>

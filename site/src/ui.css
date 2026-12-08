@@ -1,0 +1,820 @@
+/* IKONS Christmas 2026 — interface layer. Tokens from tokens.css only.
+   Voice: a printed holiday card left by the fire. Paper tags, gold thread, letterpress type. */
+
+.ik-ui {
+  /* derived from tokens */
+  --paper: var(--snow);
+  --paper-warm: color-mix(in oklch, var(--snow) 86%, var(--ember));
+  --paper-ink: var(--ink-0);
+  --paper-ink-soft: color-mix(in oklch, var(--ink-0) 76%, var(--snow));      /* ≈ 9:1 on paper */
+  --paper-rule: color-mix(in oklch, var(--gold-ink) 22%, transparent);
+  --paper-rule-strong: color-mix(in oklch, var(--gold) 55%, var(--gold-ink));
+  --paper-alert: color-mix(in oklch, var(--berry) 78%, var(--ink-0));          /* ≈ 6.5:1 on paper */
+  --thread: var(--gold);
+  --ik-scrim: color-mix(in oklch, var(--ink-0) 78%, transparent);
+  --halo: 0 0 0.08em var(--ink-0), 0 0 0.3em var(--ink-0), 0 0 1.2em color-mix(in oklch, var(--ink-0) 80%, transparent);
+  --halo-sm: 0 0 2px var(--ink-0), 0 0 6px var(--ink-0), 0 0 14px var(--ink-0);
+  --grain: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.85' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 .35 0 0 0 0 .25 0 0 0 0 .15 0 0 0 .11 0'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+  --pad-x: max(clamp(1rem, 3.2vw, 3.5rem), env(safe-area-inset-left), env(safe-area-inset-right));
+  --pad-top: max(clamp(1rem, 3vw, 3rem), env(safe-area-inset-top));
+  --pad-bottom: max(clamp(1.25rem, 4vh, 3.5rem), calc(env(safe-area-inset-bottom) + 1rem));
+
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-ui);
+  pointer-events: none;
+  font-family: var(--font-body);
+  color: var(--snow);
+}
+.ik-ui :where(button, a, input, textarea, label, dialog) { pointer-events: auto; }
+.ik-ui :where(h1, h2, p) { margin: 0; }
+.ik-ui :where(h1, h2) { text-wrap: balance; font-weight: 400; }
+.ik-main { position: absolute; inset: 0; }
+
+/* chrome fades as a whole for camera moves / the finale */
+.ik-fade {
+  transition: opacity var(--dur-3) var(--ease-out), visibility 0s linear 0s;
+}
+.ik-ui.is-hidden .ik-fade,
+.ik-ui.is-finale .ik-fade,
+.ik-ui.is-hidden .ik-finale {
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity var(--dur-3) var(--ease-out), visibility 0s linear var(--dur-3);
+}
+
+/* soft night scrim behind text over the scene; glyph halos guarantee contrast */
+.ik-masthead, .ik-countdown, .ik-hang { isolation: isolate; }
+.ik-masthead::before, .ik-countdown::before, .ik-hang::before {
+  content: '';
+  position: absolute;
+  z-index: -1;
+  inset: -3.5rem -5rem;
+  background: radial-gradient(closest-side, var(--ik-scrim) 35%, transparent);
+  pointer-events: none;
+}
+
+/* ================================================================ masthead */
+.ik-masthead {
+  position: absolute;
+  top: var(--pad-top);
+  left: var(--pad-x);
+}
+.ik-brand {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  font: 400 var(--step-1)/1 var(--font-display);
+  text-shadow: var(--halo);
+}
+.ik-brand-logo {
+  display: block;
+  height: clamp(2rem, 1.6rem + 1.2vw, 2.75rem);
+  width: auto;
+  filter: drop-shadow(0 0 3px var(--ink-0)) drop-shadow(0 0 10px var(--ink-0));
+}
+.ik-brand-rule {
+  width: 1px;
+  align-self: stretch;
+  margin-block: 0.35em;
+  background: color-mix(in oklch, var(--snow) 40%, transparent);
+}
+.ik-brand-year { white-space: nowrap; }
+
+/* ================================================================ countdown — a card on the mantel */
+.ik-countdown {
+  position: absolute;
+  top: var(--pad-top);
+  right: var(--pad-x);
+  text-align: end;
+  text-shadow: var(--halo);
+}
+.ik-cd-clock {
+  --gap: clamp(0.9rem, 0.6rem + 1.4vw, 1.9rem);
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: 1fr;                    /* equal columns: separators sit evenly between numerals */
+  justify-content: end;
+  gap: var(--gap);
+}
+.ik-cd-unit {
+  position: relative;
+  display: grid;
+  justify-items: center;
+}
+.ik-cd-unit + .ik-cd-unit::before {          /* gold printer's dot between units */
+  content: '';
+  position: absolute;
+  left: calc(var(--gap) / -2 - 2px);
+  top: calc(var(--step-3) * 0.48);
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: var(--gold);
+  box-shadow: 0 0 6px var(--ink-0);
+}
+.ik-cd-num {
+  display: flex;
+  font: 400 var(--step-3)/1 var(--font-display);
+  font-variant-numeric: tabular-nums lining-nums;
+  color: var(--snow);
+}
+.ik-cd-d {                                   /* fixed-width digit cells: no jitter */
+  display: inline-block;
+  width: 0.64em;
+  text-align: center;
+}
+.ik-cd-lab {
+  margin-top: var(--space-2);
+  font-size: var(--step--1);
+  line-height: 1.2;
+  color: var(--snow-dim);
+  text-shadow: var(--halo-sm);
+}
+.ik-cd-caption {
+  margin-top: var(--space-3);
+  font: 400 var(--step-1)/1.2 var(--font-display);
+  color: var(--snow);
+}
+.ik-cd-eve { display: none; }
+
+/* Christmas Eve: the hours become the occasion */
+.ik-ui.is-eve .ik-cd-unit[data-unit='days'] { display: none; }
+.ik-ui.is-eve .ik-cd-unit[data-unit='hours']::before { display: none; }
+.ik-ui.is-eve .ik-cd-eve {
+  display: block;
+  margin-bottom: var(--space-2);
+  font: 400 var(--step-2)/1.1 var(--font-display);
+  color: var(--gold);
+}
+.ik-ui.is-eve .ik-cd-num {
+  font-size: calc(var(--step-3) * 1.18);
+  color: var(--gold);
+  text-shadow: var(--halo), 0 0 0.6em color-mix(in oklch, var(--ember) 45%, transparent);
+}
+.ik-ui.is-eve .ik-cd-unit + .ik-cd-unit::before { top: calc(var(--step-3) * 1.18 * 0.48); }
+.ik-ui.is-eve .ik-cd-caption::after { content: ' morning'; }
+
+/* ================================================================ hang a wish — a paper gift tag on gold thread */
+.ik-hang {
+  position: absolute;
+  bottom: var(--pad-bottom);
+  left: clamp(var(--pad-x), 9vw, 11rem);
+  display: grid;
+  justify-items: start;
+  gap: var(--space-2);
+  max-width: min(26rem, calc(100vw - 2 * var(--pad-x)));
+}
+
+.ik-tag {
+  --hole-x: 1.55rem;
+  position: relative;
+  display: block;
+  margin: 0;
+  padding: 2.25rem 0 0 0;                  /* room for the thread */
+  border: 0;
+  background: none;
+  color: var(--paper-ink);
+  font: inherit;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+  transform: rotate(-2.5deg);
+  transform-origin: var(--hole-x) 4.1rem;
+  filter: drop-shadow(0 0.7rem 0.9rem color-mix(in oklch, var(--ink-0) 75%, transparent))
+          drop-shadow(0 1px 1px color-mix(in oklch, var(--ink-0) 60%, transparent));
+  transition: transform var(--dur-2) var(--ease-out);
+}
+.ik-tag[hidden] { display: none; }
+.ik-tag:hover { transform: rotate(-0.5deg) translateY(-3px); }
+.ik-tag:active { transform: rotate(-0.5deg) translateY(0); transition-duration: var(--dur-1); }
+.ik-tag:focus-visible { outline-offset: 6px; border-radius: var(--radius); }
+
+.ik-tag-paper {
+  position: relative;
+  display: flex;
+  align-items: center;
+  height: 3.75rem;
+  padding: 0 1.75rem 0 3.25rem;
+  background: var(--grain), linear-gradient(100deg, var(--paper) 40%, var(--paper-warm));
+  clip-path: polygon(1.5rem 0, 100% 0, 100% 100%, 1.5rem 100%, 0 50%);
+  -webkit-mask: radial-gradient(circle at var(--hole-x) 50%, transparent 0.3rem, #000 calc(0.3rem + 0.75px));
+          mask: radial-gradient(circle at var(--hole-x) 50%, transparent 0.3rem, #000 calc(0.3rem + 0.75px));
+}
+.ik-tag-paper::before {                      /* hole reinforcement */
+  content: '';
+  position: absolute;
+  left: calc(var(--hole-x) - 0.55rem);
+  top: calc(50% - 0.55rem);
+  width: 1.1rem;
+  height: 1.1rem;
+  border-radius: 50%;
+  border: 2px solid var(--paper-rule-strong);
+}
+.ik-tag-paper::after {                       /* letterpress frame */
+  content: '';
+  position: absolute;
+  inset: 0.3rem 0.3rem 0.3rem 2.75rem;
+  border: 1px solid var(--paper-rule);
+  border-radius: 2px;
+}
+.ik-tag-text {
+  font: 400 var(--step-1)/1 var(--font-display);
+  white-space: nowrap;
+}
+.ik-tag-thread {
+  position: absolute;
+  left: calc(var(--hole-x) - 1.5rem);
+  top: 0;
+  width: 3rem;
+  height: 4.125rem;
+  overflow: visible;
+  z-index: 1;
+  pointer-events: none;
+}
+.ik-tag-thread path,
+.ik-card-thread path {
+  fill: none;
+  stroke: var(--thread);
+  stroke-width: 1.5;
+  stroke-linecap: round;
+}
+
+.ik-count {
+  font-size: var(--step-0);
+  line-height: 1.4;
+  color: var(--snow);
+  text-shadow: var(--halo-sm);
+  padding-left: 0.25rem;
+}
+.ik-status {
+  min-height: 1.4em;
+  padding-left: 0.25rem;
+  font: 400 var(--step-1)/1.3 var(--font-display);
+  color: var(--gold);
+  text-shadow: var(--halo-sm);
+  transition: opacity 800ms var(--ease-out);
+}
+.ik-status:empty { min-height: 0; }
+.ik-status:not(:empty) { animation: ik-fade-up var(--dur-3) var(--ease-out); }
+.ik-status.is-fading { opacity: 0; }
+
+/* ================================================================ composer — a gift tag by the fire */
+.ik-dialog {
+  width: min(38rem, calc(100vw - 2rem));
+  max-width: none;
+  max-height: none;
+  margin: auto;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--paper-ink);
+  overflow: visible;
+}
+.ik-dialog::backdrop {
+  background: color-mix(in oklch, var(--ink-0) 58%, transparent);
+  pointer-events: auto;                       /* light dismiss: root is pointer-events: none */
+}
+.ik-dialog[open]::backdrop { animation: ik-fade-in var(--dur-2) var(--ease-out); }
+.ik-dialog.is-closing::backdrop,
+.ik-dialog.is-lifting::backdrop { animation: ik-fade-out var(--dur-3) var(--ease-out) forwards; }
+
+.ik-card {
+  --cut: 2rem;
+  --hole-y: 1.4rem;
+  position: relative;
+  padding-top: 3.5rem;                       /* thread loop */
+  filter: drop-shadow(0 1.5rem 2.5rem color-mix(in oklch, var(--ink-0) 70%, transparent))
+          drop-shadow(0 2px 3px color-mix(in oklch, var(--ink-0) 50%, transparent));
+}
+.ik-dialog[open] .ik-card { animation: ik-card-in var(--dur-3) var(--ease-out); }
+.ik-dialog.is-closing .ik-card { animation: ik-card-out var(--dur-2) var(--ease-out) forwards; }
+.ik-dialog.is-lifting .ik-card { animation: ik-card-lift 1100ms var(--ease-out) forwards; }
+
+.ik-card-thread {
+  position: absolute;
+  top: 0;
+  left: calc(50% - 2.5rem);
+  width: 5rem;
+  height: calc(3.5rem + var(--hole-y) + 0.3rem);
+  z-index: 1;
+  overflow: visible;
+  pointer-events: none;
+}
+
+.ik-paper {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100dvh - 3.5rem - 2rem);
+  padding-top: 2.75rem;                      /* hole zone, does not scroll */
+  background:
+    var(--grain),
+    radial-gradient(130% 100% at 50% 0%, var(--paper) 50%, var(--paper-warm));
+  clip-path: polygon(var(--cut) 0, calc(100% - var(--cut)) 0, 100% var(--cut), 100% 100%, 0 100%, 0 var(--cut));
+  -webkit-mask: radial-gradient(circle at 50% var(--hole-y), transparent 0.42rem, #000 calc(0.42rem + 0.75px));
+          mask: radial-gradient(circle at 50% var(--hole-y), transparent 0.42rem, #000 calc(0.42rem + 0.75px));
+}
+.ik-paper::before {                          /* hole reinforcement */
+  content: '';
+  position: absolute;
+  left: calc(50% - 0.8rem);
+  top: calc(var(--hole-y) - 0.8rem);
+  width: 1.6rem;
+  height: 1.6rem;
+  border-radius: 50%;
+  border: 2px solid var(--paper-rule-strong);
+}
+.ik-paper::after {                           /* printed frame; corners open where the tag is cut */
+  content: '';
+  position: absolute;
+  inset: 0.55rem;
+  border: 1px solid var(--paper-rule);
+  pointer-events: none;
+}
+
+/* focus on paper: ink ring with an ember halo (ember alone is too faint on cream) */
+.ik-paper :focus-visible {
+  outline: 2px solid var(--paper-ink);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 5px color-mix(in oklch, var(--ember) 45%, transparent);
+}
+
+.ik-close {
+  position: absolute;
+  top: 0.6rem;
+  right: 1.6rem;
+  z-index: 2;
+  display: grid;
+  place-items: center;
+  width: 2.75rem;
+  height: 2.75rem;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--paper-ink-soft);
+  cursor: pointer;
+  transition: background var(--dur-1) var(--ease-out), color var(--dur-1) var(--ease-out);
+}
+.ik-close:hover { background: color-mix(in oklch, var(--paper-ink) 8%, transparent); color: var(--paper-ink); }
+.ik-close:disabled { opacity: 0.4; cursor: default; }
+
+.ik-form {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-4);
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 0 clamp(1.25rem, 4vw, 2.75rem) clamp(1.5rem, 4vw, 2.5rem);
+  scrollbar-width: thin;
+  scrollbar-color: var(--paper-rule-strong) transparent;
+}
+.ik-wish-title {
+  font: 400 var(--step-2)/1.1 var(--font-display);
+  text-align: center;
+  max-width: 22ch;
+  margin-inline: auto;
+}
+
+/* the wish itself: written on ruled lines, set in the display face */
+.ik-field { display: grid; gap: var(--space-2); }
+.ik-field-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: var(--space-4);
+}
+.ik-field-head label {
+  font-size: var(--step-0);
+  font-weight: 600;
+  color: var(--paper-ink);
+}
+.ik-counter {
+  font-size: var(--step--1);
+  font-variant-numeric: tabular-nums;
+  color: var(--paper-ink-soft);
+  transition: color var(--dur-2) var(--ease-out);
+}
+.ik-counter.is-near { color: var(--paper-alert); font-weight: 600; }
+
+.ik-lines { --lh: 2.25rem; }
+.ik-wish-text {
+  display: block;
+  width: 100%;
+  min-height: calc(var(--lh) * 3 + 0.5rem);
+  max-height: calc(var(--lh) * 6 + 0.5rem);
+  field-sizing: content;
+  margin: 0;
+  padding: 0.25rem 0.25rem 0.25rem;
+  border: 0;
+  border-radius: 0;
+  resize: none;
+  background:
+    linear-gradient(transparent calc(var(--lh) - 1px), var(--paper-rule) calc(var(--lh) - 1px)) 0 0.25rem / 100% var(--lh) local;
+  color: var(--paper-ink);
+  font: 400 var(--step-1)/var(--lh) var(--font-display);
+  caret-color: var(--berry);
+  overflow-y: auto;
+}
+.ik-wish-text::placeholder { color: var(--paper-ink-soft); opacity: 1; }
+.ik-wish-text:focus { outline: none; }
+.ik-wish-text:focus-visible {                /* a printed frame, ≥ 3:1 on paper */
+  outline: 1.5px solid var(--paper-rule-strong);
+  outline-offset: 6px;
+  border-radius: 1px;
+  box-shadow: none;
+}
+.ik-wish-text:read-only { color: var(--paper-ink-soft); }
+
+.ik-privacy {
+  max-width: 65ch;
+  font-size: var(--step--1);
+  line-height: 1.5;
+  color: var(--paper-ink-soft);
+}
+
+/* ornament box: a dark velvet tray, so metallic thumbnails glow as they do on the tree */
+.ik-families, .ik-colours {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.ik-families > legend, .ik-colours > legend {
+  padding: 0;
+  margin-bottom: var(--space-2);
+  font-size: var(--step-0);
+  font-weight: 600;
+  color: var(--paper-ink);
+}
+.ik-colours > legend { position: absolute !important; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+
+.ik-shelf {
+  --cell-w: 3.75rem;
+  --cell-h: 4.5rem;
+  display: grid;
+  grid-template-columns: repeat(9, minmax(0, 1fr));
+  gap: 1px;
+  padding: 1px;
+  border-radius: var(--radius);
+  background: var(--ink-2);                  /* shows through the gaps as compartment walls */
+  box-shadow: 0 0 0 1px var(--ink-0), 0 2px 0 color-mix(in oklch, var(--snow) 60%, transparent);
+  overflow: hidden;
+}
+.ik-orn {
+  position: relative;
+  display: grid;
+  place-items: center;
+  height: var(--cell-h);
+  background: radial-gradient(90% 80% at 50% 35%, var(--ink-1), var(--ink-0));
+  cursor: pointer;
+}
+.ik-orn::before {                            /* selection: a pool of warm light, ringed in gold */
+  content: '';
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 3.25rem;
+  height: 3.25rem;
+  translate: -50% -50%;
+  border-radius: 50%;
+  transition: background var(--dur-2) var(--ease-out), box-shadow var(--dur-2) var(--ease-out);
+}
+.ik-orn input {
+  position: absolute;
+  inset: 0;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+.ik-orn img {
+  position: relative;
+  width: 3rem;
+  height: 3rem;
+  object-fit: contain;
+  pointer-events: none;
+  user-select: none;
+  transition: transform var(--dur-2) var(--ease-out);
+}
+.ik-orn-fallback { display: none; }
+.ik-orn:hover::before { background: color-mix(in oklch, var(--gold) 14%, transparent); }
+.ik-orn:hover img { transform: translateY(-2px); }
+.ik-orn:has(input:checked)::before {
+  background: radial-gradient(closest-side, color-mix(in oklch, var(--ember) 50%, transparent), color-mix(in oklch, var(--gold) 10%, transparent));
+  box-shadow: 0 0 0 2px var(--gold);
+}
+.ik-orn:has(input:checked) img { transform: scale(1.08); }
+.ik-orn:has(input:focus-visible) {
+  outline: 2px solid var(--snow);
+  outline-offset: -4px;
+  box-shadow: inset 0 0 0 6px color-mix(in oklch, var(--ember) 55%, transparent);
+  z-index: 1;
+}
+.ik-orn input:focus-visible { outline: none; box-shadow: none; }
+/* thumbnail missing: show the name instead */
+.ik-orn.no-thumb img { position: absolute; width: 1px; height: 1px; opacity: 0; }
+.ik-orn.no-thumb .ik-orn-fallback {
+  display: block;
+  position: relative;
+  padding-inline: 0.2rem;
+  font-size: 0.75rem;
+  line-height: 1.15;
+  text-align: center;
+  color: var(--snow);
+}
+
+/* chosen ornament + colourways */
+.ik-chosen {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: var(--space-4);
+}
+.ik-preview {                                /* porthole of night behind the chosen ornament */
+  display: grid;
+  place-items: center;
+  width: 4.75rem;
+  height: 4.75rem;
+  border-radius: 50%;
+  background: radial-gradient(circle at 50% 40%, var(--ink-1), var(--ink-0) 70%);
+  box-shadow: 0 0 0 1px var(--paper-rule-strong), 0 0 0 4px var(--paper), 0 0 0 5px var(--paper-rule);
+}
+.ik-preview-img {
+  width: 3.75rem;
+  height: 3.75rem;
+  object-fit: contain;
+  transform-origin: 50% 0;
+  animation: ik-swing 5.5s ease-in-out infinite alternate;
+}
+.ik-preview-img.is-missing { visibility: hidden; }
+.ik-chosen-body { display: grid; gap: var(--space-1); min-width: 0; }
+.ik-chosen-name {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  column-gap: var(--space-2);
+  font: 400 var(--step-1)/1.2 var(--font-display);
+}
+.ik-chosen-colour {
+  font: 500 var(--step--1)/1.2 var(--font-body);
+  color: var(--paper-ink-soft);
+}
+.ik-colours[hidden] { display: none; }
+.ik-colour-list { display: flex; flex-wrap: wrap; gap: 0 var(--space-1); }
+.ik-swatch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: 2.75rem;
+  padding: 0 var(--space-3) 0 var(--space-2);
+  border-radius: 999px;
+  cursor: pointer;
+  font-size: var(--step--1);
+  color: var(--paper-ink);
+}
+.ik-swatch input { position: absolute; inset: 0; margin: 0; opacity: 0; cursor: pointer; }
+.ik-swatch-dot {
+  --sw: var(--gold);
+  width: 1.25rem;
+  height: 1.25rem;
+  border-radius: 50%;
+  background: radial-gradient(circle at 35% 30%, color-mix(in oklch, var(--sw) 55%, var(--snow)) 0 15%, var(--sw) 55%, color-mix(in oklch, var(--sw) 70%, var(--ink-0)));
+  box-shadow: inset 0 0 0 1px color-mix(in oklch, var(--ink-0) 30%, transparent);
+  transition: box-shadow var(--dur-2) var(--ease-out);
+}
+.ik-swatch:hover { background: color-mix(in oklch, var(--paper-ink) 6%, transparent); }
+.ik-swatch:has(input:checked) .ik-swatch-dot {
+  box-shadow: inset 0 0 0 1px color-mix(in oklch, var(--ink-0) 30%, transparent), 0 0 0 2px var(--paper), 0 0 0 4px var(--paper-ink);
+}
+.ik-swatch:has(input:checked) .ik-swatch-name { font-weight: 700; }
+.ik-swatch:has(input:focus-visible) {
+  outline: 2px solid var(--paper-ink);
+  outline-offset: 0;
+  box-shadow: 0 0 0 5px color-mix(in oklch, var(--ember) 45%, transparent);
+}
+.ik-swatch input:focus-visible { outline: none; box-shadow: none; }
+.ik-swatch[data-colour='gold'] .ik-swatch-dot,
+.ik-swatch[data-colour='medallion'] .ik-swatch-dot { --sw: var(--gold); }
+.ik-swatch[data-colour='red'] .ik-swatch-dot { --sw: var(--berry); }
+.ik-swatch[data-colour='green'] .ik-swatch-dot { --sw: var(--pine); }
+.ik-swatch[data-colour='champagne'] .ik-swatch-dot { --sw: color-mix(in oklch, var(--gold) 45%, var(--snow)); }
+.ik-swatch[data-colour='satin'] .ik-swatch-dot { --sw: color-mix(in oklch, var(--snow) 72%, var(--ink-2)); }
+.ik-swatch[data-colour='pearl'] .ik-swatch-dot { --sw: var(--snow); }
+.ik-swatch[data-colour='frost'] .ik-swatch-dot { --sw: color-mix(in oklch, var(--snow) 78%, var(--pine)); }
+.ik-swatch[data-colour='natural'] .ik-swatch-dot { --sw: color-mix(in oklch, var(--ember) 45%, var(--gold-ink)); }
+
+/* error + actions */
+.ik-error {
+  color: var(--paper-alert);
+  font-weight: 600;
+  font-size: var(--step-0);
+  line-height: 1.45;
+  max-width: 65ch;
+}
+.ik-error:empty { display: block; height: 0; margin-block: calc(var(--space-5) / -2); }
+.ik-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-3) var(--space-5);
+  padding-top: var(--space-4);
+  border-top: 1px solid var(--paper-rule);
+}
+.ik-submit-hint {
+  margin-right: auto;
+  font-size: var(--step--1);
+  color: var(--paper-ink-soft);
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity var(--dur-2) var(--ease-out), visibility 0s linear var(--dur-2);
+}
+.ik-submit-hint.is-shown { opacity: 1; visibility: visible; transition-delay: 0s; }
+.ik-submit {
+  min-height: 3rem;
+  padding: 0.7rem 1.6rem 0.8rem;
+  border: 0;
+  border-radius: var(--radius);
+  background: var(--ink-0);
+  color: var(--gold);                         /* gold foil on ink ≈ 10:1 */
+  font: 400 var(--step-1)/1.1 var(--font-display);
+  cursor: pointer;
+  box-shadow: 0 1px 0 color-mix(in oklch, var(--snow) 50%, transparent), 0 6px 14px -6px color-mix(in oklch, var(--ink-0) 70%, transparent);
+  transition: background var(--dur-1) var(--ease-out), transform var(--dur-2) var(--ease-out), color var(--dur-1) var(--ease-out);
+}
+.ik-submit:hover:not(:disabled) { background: var(--ink-2); transform: translateY(-1px); }
+.ik-submit:active:not(:disabled) { transform: translateY(0); }
+.ik-submit:disabled {
+  background: color-mix(in oklch, var(--ink-0) 22%, var(--paper));
+  color: var(--paper-ink-soft);
+  box-shadow: none;
+  cursor: not-allowed;
+}
+.ik-submit.is-busy:disabled {
+  background: var(--ink-1);
+  color: var(--gold);
+  cursor: progress;
+  animation: ik-breathe 1.6s ease-in-out infinite alternate;
+}
+
+/* ================================================================ finale */
+.ik-finale {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding: var(--pad-top) var(--pad-x) var(--pad-bottom);
+  text-align: center;
+  transition: opacity var(--dur-3) var(--ease-out), visibility 0s linear 0s;
+}
+.ik-finale[hidden] { display: none; }
+.ik-finale-card {
+  position: relative;
+  isolation: isolate;
+  display: grid;
+  justify-items: center;
+  gap: var(--space-5);
+  max-width: 65ch;
+  text-shadow: var(--halo);
+}
+.ik-finale-card::before {
+  content: '';
+  position: absolute;
+  z-index: -1;
+  inset: -6rem -8rem;
+  background: radial-gradient(closest-side, var(--ik-scrim) 45%, transparent);
+}
+.ik-finale-title {
+  font: 400 var(--step-4)/1 var(--font-display);
+  color: var(--snow);
+  outline: none;
+}
+.ik-finale-logo {
+  display: block;
+  height: clamp(2.75rem, 2rem + 2.5vw, 4.5rem);
+  width: auto;
+  filter: drop-shadow(0 0 4px var(--ink-0)) drop-shadow(0 0 14px var(--ink-0));
+}
+.ik-finale-line {
+  font: 400 var(--step-1)/1.4 var(--font-display);
+  color: var(--snow);
+  text-wrap: balance;
+}
+.ik-finale.is-shown .ik-finale-card::before { animation: ik-fade-in 2.4s var(--ease-out) both; }
+.ik-finale.is-shown .ik-finale-title { animation: ik-reveal 2.6s var(--ease-out) 0.2s both; }
+.ik-finale.is-shown .ik-finale-logo { animation: ik-reveal 2.2s var(--ease-out) 1.6s both; }
+.ik-finale.is-shown .ik-finale-line { animation: ik-reveal 2.2s var(--ease-out) 2.6s both; }
+
+/* ================================================================ keyframes */
+@keyframes ik-fade-in { from { opacity: 0; } }
+@keyframes ik-fade-out { to { opacity: 0; } }
+@keyframes ik-fade-up { from { opacity: 0; transform: translateY(0.4rem); } }
+@keyframes ik-card-in { from { opacity: 0; transform: translateY(1.75rem) rotate(-1.2deg); } }
+@keyframes ik-card-out { to { opacity: 0; transform: translateY(1rem); } }
+@keyframes ik-card-lift {
+  0%   { transform: none; opacity: 1; }
+  18%  { transform: translateY(0.6rem) rotate(0.4deg); opacity: 1; }
+  100% { transform: translateY(-60vh) rotate(-5deg) scale(0.86); opacity: 0; }
+}
+@keyframes ik-swing { from { rotate: -3.5deg; } to { rotate: 3.5deg; } }
+@keyframes ik-breathe { from { opacity: 1; } to { opacity: 0.78; } }
+@keyframes ik-reveal { from { opacity: 0; transform: translateY(0.5em); filter: blur(6px); } }
+@keyframes ik-sheet-in { from { transform: translateY(100%); } }
+@keyframes ik-sheet-out { to { transform: translateY(100%); } }
+
+/* ================================================================ layout: wide screens — composer sits over the hearth, tree stays in view */
+@media (min-width: 64rem) {
+  .ik-dialog { margin-inline: auto max(2rem, 7vw); }
+  .ik-dialog::backdrop {
+    background: linear-gradient(to right,
+      color-mix(in oklch, var(--ink-0) 18%, transparent) 15%,
+      color-mix(in oklch, var(--ink-0) 70%, transparent) 70%);
+  }
+}
+
+/* ================================================================ layout: narrow screens */
+@media (max-width: 46rem) {
+  .ik-countdown {
+    top: calc(var(--pad-top) + clamp(2rem, 1.6rem + 1.2vw, 2.75rem) + var(--space-4));
+    right: auto;
+    left: var(--pad-x);
+    text-align: start;
+  }
+  .ik-cd-clock { justify-content: start; --gap: 0.9rem; }
+  .ik-cd-num { font-size: var(--step-2); }
+  .ik-ui.is-eve .ik-cd-num { font-size: calc(var(--step-2) * 1.15); }
+  .ik-cd-unit + .ik-cd-unit::before { top: calc(var(--step-2) * 0.48); }
+  .ik-ui.is-eve .ik-cd-unit + .ik-cd-unit::before { top: calc(var(--step-2) * 1.15 * 0.48); }
+  .ik-cd-caption { margin-top: var(--space-2); font-size: var(--step-0); }
+  .ik-ui.is-eve .ik-cd-eve { font-size: var(--step-1); }
+
+  .ik-hang {
+    left: 50%;
+    translate: -50% 0;
+    justify-items: center;
+    text-align: center;
+    width: max-content;
+  }
+}
+
+@media (max-width: 40rem) {
+  /* composer becomes a bottom sheet */
+  .ik-dialog {
+    width: 100%;
+    margin: auto 0 0;
+  }
+  .ik-card { padding-top: 0; }
+  .ik-card-thread { display: none; }
+  .ik-paper {
+    --cut: 0px;
+    max-height: calc(100dvh - 1.5rem);
+    border-radius: 1rem 1rem 0 0;
+    clip-path: inset(0 round 1rem 1rem 0 0);
+    padding-top: 2.6rem;
+  }
+  .ik-paper::after { inset: 0.5rem 0.5rem 0; border-bottom: 0; border-radius: 0.6rem 0.6rem 0 0; }
+  .ik-close { right: 0.6rem; top: 0.4rem; }
+  .ik-form { padding-bottom: max(1.25rem, calc(env(safe-area-inset-bottom) + 0.75rem)); }
+  .ik-dialog[open] .ik-card { animation: ik-sheet-in var(--dur-3) var(--ease-out); }
+  .ik-dialog.is-closing .ik-card { animation: ik-sheet-out var(--dur-2) var(--ease-out) forwards; }
+
+  /* ornament box becomes a two-row tray that scrolls sideways; the cut-off column hints at more */
+  .ik-shelf {
+    grid-template-columns: none;
+    grid-template-rows: repeat(2, var(--cell-h));
+    grid-auto-flow: column;
+    grid-auto-columns: 4rem;
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    scroll-snap-type: x proximity;
+    scrollbar-width: none;
+  }
+  .ik-shelf::-webkit-scrollbar { display: none; }
+  .ik-orn { scroll-snap-align: start; }
+  .ik-submit { flex: 1 1 100%; }
+  .ik-submit-hint { margin-right: 0; flex: 1 1 100%; text-align: center; order: 2; }
+  .ik-submit-hint:not(.is-shown) { display: none; }
+}
+
+@media (max-width: 22rem) {
+  .ik-brand { font-size: var(--step-0); }
+  .ik-cd-clock { --gap: 0.6rem; }
+}
+
+/* ================================================================ reduced motion: crossfades only */
+@media (prefers-reduced-motion: reduce) {
+  .ik-tag, .ik-tag:hover, .ik-tag:active { transform: rotate(-2.5deg); }
+  .ik-orn img, .ik-orn:hover img, .ik-orn:has(input:checked) img { transform: none; }
+  .ik-submit:hover:not(:disabled) { transform: none; }
+  .ik-preview-img { animation: none; }
+  .ik-submit.is-busy:disabled { animation: none; }
+  .ik-status:not(:empty) { animation-name: ik-fade-in; }
+  .ik-dialog[open] .ik-card { animation-name: ik-fade-in; }
+  .ik-dialog.is-closing .ik-card,
+  .ik-dialog.is-lifting .ik-card { animation-name: ik-fade-out; }
+  .ik-finale.is-shown .ik-finale-title,
+  .ik-finale.is-shown .ik-finale-logo,
+  .ik-finale.is-shown .ik-finale-line { animation-name: ik-fade-in; }
+}

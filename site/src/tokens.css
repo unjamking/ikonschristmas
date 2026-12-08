@@ -1,0 +1,53 @@
+/* IKONS Christmas 2026 — shared design tokens. Every module styles itself from these. */
+@import '@fontsource/gloock/400.css';
+@import '@fontsource-variable/hanken-grotesk/index.css';
+@import '@fontsource-variable/martian-mono/index.css';
+
+:root {
+  /* voice: hearth-lit, hand-made, quietly technical (the >IKONS prompt) */
+  --font-display: 'Gloock', 'Iowan Old Style', Georgia, serif;   /* headlines, numerals, "Merry Christmas" */
+  --font-body: 'Hanken Grotesk Variable', system-ui, sans-serif; /* UI + copy */
+  --font-mono: 'Martian Mono Variable', ui-monospace, monospace; /* ASCII loader + prompt details only */
+
+  /* palette: night ink ground, ember + gold light, pine + berry accents (OKLCH) */
+  --ink-0: oklch(0.13 0.012 45);     /* deepest night, page bg */
+  --ink-1: oklch(0.18 0.016 45);     /* raised surfaces */
+  --ink-2: oklch(0.25 0.02 45);      /* borders on dark, hover */
+  --snow: oklch(0.95 0.012 80);      /* primary text on dark (≈ 16:1 on ink-0) */
+  --snow-dim: oklch(0.80 0.02 75);   /* secondary text (≥ 7:1 on ink-0) */
+  --ember: oklch(0.74 0.15 55);      /* firelight accent, focus rings */
+  --gold: oklch(0.82 0.11 85);       /* star, highlights, primary action */
+  --gold-ink: oklch(0.22 0.04 70);   /* text on gold */
+  --pine: oklch(0.42 0.07 160);
+  --berry: oklch(0.52 0.17 25);
+  --scrim: oklch(0.13 0.012 45 / 0.72);
+
+  /* type scale (≥1.25 ratio, fluid) */
+  --step--1: clamp(0.8rem, 0.78rem + 0.1vw, 0.875rem);
+  --step-0: clamp(1rem, 0.96rem + 0.2vw, 1.125rem);
+  --step-1: clamp(1.25rem, 1.15rem + 0.5vw, 1.5rem);
+  --step-2: clamp(1.6rem, 1.4rem + 1vw, 2.1rem);
+  --step-3: clamp(2.1rem, 1.7rem + 2vw, 3.2rem);
+  --step-4: clamp(2.8rem, 2rem + 4vw, 5.5rem);
+
+  --space-1: 0.25rem; --space-2: 0.5rem; --space-3: 0.75rem; --space-4: 1rem;
+  --space-5: 1.5rem; --space-6: 2rem; --space-7: 3rem; --space-8: 4.5rem;
+  --radius: 0.375rem;
+
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);   /* expo-ish; no bounce */
+  --dur-1: 160ms; --dur-2: 320ms; --dur-3: 700ms;
+
+  /* z-index scale */
+  --z-scene: 0; --z-ui: 10; --z-dialog: 30; --z-toast: 40; --z-loader: 50;
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; background: var(--ink-0); color: var(--snow); }
+body { font: 400 var(--step-0)/1.6 var(--font-body); -webkit-font-smoothing: antialiased; }
+:focus-visible { outline: 2px solid var(--ember); outline-offset: 3px; }
+.visually-hidden { position: absolute !important; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 1ms !important; animation-iteration-count: 1 !important; transition-duration: 1ms !important; }
+}
+
+#scene { position: fixed; inset: 0; z-index: var(--z-scene); display: block; }

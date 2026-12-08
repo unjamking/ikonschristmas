@@ -1,0 +1,144 @@
+/* IKONS Christmas 2026: ASCII loading screen. Scoped to .ikl (added to #loader by loader.js). */
+
+.ikl {
+  /* tree palette: every colour is at least 5:1 on --ink-0 */
+  --ikl-edge: oklch(0.72 0.09 158);     /* branch outlines: lifted pine, 8.4:1 */
+  --ikl-needle: oklch(0.64 0.075 160);  /* inner needles, 6.2:1 */
+  --ikl-trunk: oklch(0.66 0.06 60);     /* bark, 6.4:1 */
+  --ikl-berry: oklch(0.68 0.15 25);     /* lifted berry baubles, 6.5:1 */
+  --ikl-ember-c: var(--ember);          /* read by the exit canvas */
+
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-loader, 50);
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  color: var(--snow);
+  contain: layout paint;
+}
+.ikl[hidden] { display: none !important; }
+
+/* night ground with the faintest hearth warmth rising from below */
+.ikl-bg {
+  position: absolute;
+  inset: 0;
+  background:
+    radial-gradient(120% 55% at 50% 108%, oklch(0.74 0.15 55 / 0.11), transparent 70%),
+    var(--ink-0);
+}
+
+.ikl-stage {
+  position: relative;
+  display: grid;
+  font-family: var(--font-mono);
+  font-weight: 400;
+  line-height: 1.2;
+  font-variant-ligatures: none;
+  font-feature-settings: 'liga' 0, 'calt' 0;
+  font-kerning: none;
+  opacity: 0;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.ikl-stage.is-in { opacity: 1; }
+.ikl-stage[data-layout='stack'] { justify-items: center; row-gap: 2.4em; }
+.ikl-stage[data-layout='side'] { grid-template-columns: auto auto; column-gap: 6ch; align-items: end; }
+
+.ikl pre {
+  margin: 0;
+  font: inherit;
+  line-height: inherit;
+  white-space: pre;
+  overflow: visible;
+}
+.ikl-row { height: 1.2em; }
+
+/* glyph kinds */
+.ikl-e { color: var(--ikl-edge); }
+.ikl-n { color: var(--ikl-needle); }
+.ikl-l { color: var(--gold); }
+.ikl-o1 { color: var(--ember); }
+.ikl-o2 { color: var(--ikl-berry); }
+.ikl-o3 { color: var(--snow); }
+.ikl-t { color: var(--ikl-trunk); }
+.ikl-g { color: var(--snow-dim); }
+.ikl-new { color: var(--ember); text-shadow: 0 0 0.5em oklch(0.74 0.15 55 / 0.75); }  /* the glyph just typed */
+.ikl-s { display: inline-block; color: var(--gold); }
+
+.ikl-tw { animation: ikl-twinkle var(--t, 3s) ease-in-out var(--d, 0s) infinite; }
+@keyframes ikl-twinkle {
+  0%, 100% { text-shadow: none; }
+  50% { color: var(--snow); text-shadow: 0 0 0.45em var(--gold); }
+}
+
+.is-lit .ikl-s {
+  transform: scale(1.5);
+  text-shadow: 0 0 0.35em var(--gold), 0 0 1.1em oklch(0.74 0.15 55 / 0.8);
+  animation: ikl-ignite 0.7s var(--ease-out) both, ikl-breathe 2.8s ease-in-out 0.7s infinite;
+}
+@keyframes ikl-ignite {
+  from { transform: scale(0.6); color: var(--snow-dim); text-shadow: none; }
+}
+@keyframes ikl-breathe {
+  50% { text-shadow: 0 0 0.5em var(--gold), 0 0 1.6em oklch(0.74 0.15 55 / 0.95); }
+}
+
+/* brand + prompt */
+.ikl-brand { display: grid; justify-items: start; }
+.ikl-logo { color: var(--snow); }
+.ikl-line {
+  margin: 0;
+  font-size: max(1em, 12px);
+  line-height: 1.2;
+  white-space: pre;
+  color: var(--snow-dim);
+}
+.ikl-status { margin-top: 1.2em; }
+.ikl-prompt { color: var(--ember); }
+.ikl-cursor {
+  display: inline-block;
+  width: 1ch;
+  height: 1.1em;
+  margin-left: 0.5ch;
+  vertical-align: -0.2em;
+  background: var(--snow);
+  animation: ikl-blink 1.06s steps(1) infinite;
+}
+@keyframes ikl-blink { 50% { opacity: 0; } }
+.ikl-stall { contain: inline-size; justify-self: stretch; white-space: pre-wrap; visibility: hidden; opacity: 0; transition: opacity 0.6s ease, visibility 0s linear 0.6s; }
+.ikl-stall.is-on { visibility: visible; opacity: 1; transition: opacity 0.6s ease; }
+
+.ikl-sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+.ikl-fx { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+
+@media (prefers-contrast: more) {
+  .ikl {
+    --ikl-edge: oklch(0.84 0.08 158);
+    --ikl-needle: oklch(0.78 0.07 160);
+    --ikl-trunk: oklch(0.8 0.05 60);
+    --ikl-berry: oklch(0.78 0.12 25);
+  }
+  .ikl-bg { background: oklch(0.08 0.01 45); }
+  .ikl-line, .ikl-g { color: var(--snow); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ikl-tw, .ikl-cursor, .is-lit .ikl-s { animation: none !important; }
+}
+
+@media (forced-colors: active) {
+  .ikl-cursor { forced-color-adjust: none; background: CanvasText; }
+  .ikl-bg { background: Canvas; }
+}
