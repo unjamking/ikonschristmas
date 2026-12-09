@@ -1,16 +1,26 @@
 """IKONS Christmas 2026 — the cabin around the tree.
 
 Run:  blender -b --factory-startup -P tree/build_cabin.py
-Out:  site/public/models/cabin.glb  (+ dist/ikons_cabin.blend)
+      (run tree/render_backdrop.py first when the outdoor scene changes: it renders the landscape layers)
+Out:  site/public/models/cabin.glb  (+ dist/ikons_cabin.blend, textures in dist/cabin_textures/)
 
-Blender Z-up, metres. The tree stands at TREE_POS. Named empties (Anchor_*) tell the website where
-the live effects go (fire, candles, garland, wreath). Seeded: same SEED -> same cabin.
+Blender Z-up, metres. The tree stands at TREE_POS. Named empties (Anchor_*) tell the website where the live
+effects and props go. Seeded: same SEED -> same cabin.
+
+Materials carry full PBR sets (albedo, tangent normal, roughness) generated in tree/cabin_textures.py: peeled
+logs with knots/checks/draw-knife strokes, trowelled chinking, nailed floor boards, adze-hewn beams, fieldstone
+with soot, split firewood with bark + end grain. Per-instance variation comes from UV offsets/flips/atlas rows
+and vertex colours (tint, ambient occlusion, soot, charring). Meshes are joined per material on export.
 """
-import bpy, bmesh, math, random, os
+import bpy, bmesh, math, random, os, sys, json
 import numpy as np
 from mathutils import Vector, Matrix, noise
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import cabin_textures as CT  # noqa: E402
+
+ROOT = os.path.dirname(HERE)
 OUT = os.path.join(ROOT, "site", "public", "models")
 TEX = os.path.join(ROOT, "dist", "cabin_textures")
 os.makedirs(OUT, exist_ok=True)
@@ -24,8 +34,9 @@ ROOM_X = 3.8          # half width
 BACK_Y = 2.3          # inner face of the back wall
 FRONT_Y = -3.4        # side walls run to here (camera sits around y = -4.5, outside the room box)
 CEIL = 3.4
-LOG_R = 0.13
-LOG_STEP = 0.235
+LOG_R = 0.13          # nominal (window plane / anchors are derived from it)
+LR = 0.122            # actual peeled-log radius
+LOG_STEP = 0.262
 TREE_POS = Vector((-0.55, 0.35, 0.0))
 WIN = dict(x0=-2.35, x1=-0.75, z0=0.85, z1=2.5)
 FIRE = dict(x0=0.95, x1=2.65, front=1.92, ox0=1.38, ox1=2.22, oz0=0.30, oz1=1.0)
@@ -47,31 +58,32 @@ def add(name, data, matrix=None, parent=ROOT_OB):
     return ob
 
 
-def anchor(name, loc):
-    return add(name, None, Matrix.Translation(loc))
+def anchor(name, loc, rot_z=0.0):
+    return add(name, None, Matrix.Translation(loc) @ Matrix.Rotation(rot_z, 4, 'Z'))
 
 
-# --------------------------------------------------------------------------- textures (numpy, tileable)
-def fft_noise(n, m, beta, sx, sy, seed):
-    g = np.random.default_rng(seed)
-    F = np.fft.fft2(g.standard_normal((m, n)))
-    fx = np.fft.fftfreq(n)[None, :] * n / max(n, m) * sx
-    fy = np.fft.fftfreq(m)[:, None] * m / max(n, m) * sy
-    k = np.sqrt(fx ** 2 + fy ** 2)
-    k[0, 0] = 1
-    out = np.real(np.fft.ifft2(F / k ** beta))
-    out -= out.min()
-    return out / out.max()
+def smoothstep(a, b, x):
+    t = min(max((x - a) / (b - a), 0.0), 1.0)
+    return t * t * (3 - 2 * t)
 
 
+# --------------------------------------------------------------------------- textures
 def to_srgb(lin):
     lin = np.clip(lin, 0, 1)
     return np.where(lin <= 0.0031308, lin * 12.92, 1.055 * np.power(lin, 1 / 2.4) - 0.055)
 
 
-def save(name, arr, alpha=None, noncolor=False, srgb_in=False):
+def half(a):
+    h, w = a.shape[:2]
+    return a[:h // 2 * 2, :w // 2 * 2].reshape(h // 2, 2, w // 2, 2, *a.shape[2:]).mean((1, 3))
+
+
+def save(name, arr, alpha=None, noncolor=False, srgb_in=False, shrink=0):
     """arr: HxWx3, linear unless srgb_in/noncolor. Row 0 = top of the image."""
-    h, w, _ = arr.shape
+    for _ in range(shrink):
+        arr = half(arr)
+        alpha = half(alpha) if alpha is not None else None
+    h, w = arr.shape[:2]
     px = np.ones((h, w, 4), np.float32)
     px[..., :3] = arr if (noncolor or srgb_in) else to_srgb(arr)
     if alpha is not None:
@@ -87,271 +99,162 @@ def save(name, arr, alpha=None, noncolor=False, srgb_in=False):
     return img
 
 
-def normal_from(h, strength):
-    gy, gx = np.gradient(h)
-    nx, ny = -gx * strength, gy * strength
-    ln = np.sqrt(nx ** 2 + ny ** 2 + 1)
-    return np.stack([nx / ln, ny / ln, 1 / ln], -1) * 0.5 + 0.5
+def texset(prefix, d, shrink_n=0, shrink_r=1, shrink_a=0):
+    return dict(albedo=save(prefix + "_albedo", d["albedo"], shrink=shrink_a),
+                normal=save(prefix + "_normal", d["normal"], noncolor=True, shrink=shrink_n),
+                rough=save(prefix + "_rough", CT.pack_rough(d["rough"]), noncolor=True, shrink=shrink_r))
 
 
-def lerp3(a, b, t):
-    return np.asarray(a) + (np.asarray(b) - np.asarray(a)) * t[..., None]
-
-
-print("textures", flush=True)
-# hand-hewn log: honey pine, long grain along u, occasional checks (cracks)
-W, Hh = 1024, 256
-grain = fft_noise(W, Hh, 1.1, 0.25, 4.0, 1)
-fine = fft_noise(W, Hh, 0.8, 1, 1, 2)
-checks = np.clip((fft_noise(W, Hh, 1.4, 0.15, 6.0, 3) - 0.78) * 6, 0, 1)
-t = 0.55 * grain + 0.45 * fine
-log_alb = lerp3((0.20, 0.105, 0.045), (0.42, 0.25, 0.11), t ** 1.3) * (1 - 0.65 * checks[..., None])
-LOG_ALB = save("log_albedo", log_alb)
-LOG_NRM = save("log_normal", normal_from(0.6 * grain + 0.2 * fine - 0.8 * checks, 9), noncolor=True)
-MANTEL_ALB = save("mantel_albedo", log_alb * np.array([0.55, 0.45, 0.40]))
-
-# floor: wide planks running along v, per-plank tone, dark seams
-W = Hh = 1024
-n_pl = 5
-u = np.arange(W)[None, :] / W
-v = np.arange(Hh)[:, None] / Hh
-pl = np.floor(u * n_pl).astype(int) * np.ones((Hh, 1), int)
-tone = np.array([0.85, 1.0, 0.78, 0.93, 1.08])[pl]
-off = np.array([0.0, 0.37, 0.71, 0.18, 0.55])[pl]
-g2 = fft_noise(W, Hh, 1.2, 4.0, 0.35, 4)
-g2 = np.take_along_axis(np.roll(g2, 0, 0), ((np.arange(Hh)[:, None] + (off * Hh).astype(int)) % Hh), 0)
-seam_u = np.minimum((u * n_pl) % 1, 1 - (u * n_pl) % 1) * np.ones((Hh, 1))
-ends = (np.abs(((v + off) % 1.0) - 0.5) < 0.0015) & (pl % 2 == 0)
-seam = (seam_u < 0.006) | ends
-fl = lerp3((0.07, 0.035, 0.016), (0.20, 0.11, 0.05), (0.6 * g2 + 0.4 * fft_noise(W, Hh, 0.7, 1, 1, 5)) ** 1.2) * tone[..., None]
-fl[seam] *= 0.25
-FLOOR_ALB = save("floor_albedo", fl)
-FLOOR_NRM = save("floor_normal", normal_from(g2 * 0.5 - seam * 1.0, 6), noncolor=True)
-
-# stone: granular, neutral (colour comes from per-stone vertex colour)
-W = Hh = 512
-st = 0.5 * fft_noise(W, Hh, 0.6, 1, 1, 6) + 0.5 * fft_noise(W, Hh, 1.3, 1, 1, 7)
-STONE_ALB = save("stone_albedo", np.repeat((0.55 + 0.45 * st)[..., None], 3, -1) * 0.8)
-STONE_NRM = save("stone_normal", normal_from(st, 5), noncolor=True)
-mortar = 0.7 + 0.3 * fft_noise(256, 256, 0.7, 1, 1, 8)
-MORTAR_ALB = save("mortar_albedo", np.stack([mortar * 0.42, mortar * 0.39, mortar * 0.34], -1))
-
-# chinking between logs: off-white lime
-ch = 0.85 + 0.15 * fft_noise(256, 256, 0.8, 1, 1, 9)
-CHINK_ALB = save("chink_albedo", np.stack([ch * 0.62, ch * 0.58, ch * 0.50], -1))
-
-
-# nordic rug: cream ground, red + green bands, eight-point stars
-def nordic_rug(W=1024, Hh=640):
-    cream, red, green = np.array([0.62, 0.55, 0.43]), np.array([0.32, 0.025, 0.03]), np.array([0.025, 0.10, 0.05])
-    img = np.ones((Hh, W, 3)) * cream
-    cell = 8  # one knitted "stitch"
-    gx, gy = W // cell, Hh // cell
-    mask = np.zeros((gy, gx), int)  # 0 cream, 1 red, 2 green
-    for b in (2, 3, gy - 4, gy - 3):
-        mask[b, :] = 1
-    for b in (5, gy - 6):
-        mask[b, ::2] = 2
-    star = ["...X...X...", "....X.X....", "X...XXX...X", ".X.XX.XX.X.", "..XX...XX..", "XXX.....XXX",
-            "..XX...XX..", ".X.XX.XX.X.", "X...XXX...X", "....X.X....", "...X...X..."]
-    S = np.array([[c == "X" for c in r] for r in star], int)
-    for cy_ in (gy // 2,):
-        for k, cx_ in enumerate(range(10, gx - 8, 16)):
-            mask[cy_ - 5:cy_ + 6, cx_ - 5:cx_ + 6][S == 1] = 1 if k % 2 == 0 else 2
-    for cx_ in range(4, gx - 2, 4):  # small diamonds rows
-        for r in (9, gy - 10):
-            mask[r, cx_] = 2
-            mask[r - 1, cx_ - 1:cx_ + 2:2] = 2
-            mask[r + 1, cx_ - 1:cx_ + 2:2] = 2
-    cols = np.stack([cream, red, green])[mask]
-    big = np.kron(cols, np.ones((cell, cell, 1)))
-    yy, xx = np.mgrid[0:Hh, 0:W]
-    stitch = 0.82 + 0.18 * np.abs(np.sin((xx % cell) / cell * math.pi)) * np.abs(np.sin(((yy + (xx // cell % 2) * 4) % cell) / cell * math.pi))
-    wool = 0.85 + 0.15 * fft_noise(W, Hh, 0.9, 1, 1, 10)
-    return big[:Hh, :W] * (stitch * wool)[..., None]
-
-
-RUG_ALB = save("rug_albedo", nordic_rug())
-
-
-def knit(W=512, Hh=512, base=(0.30, 0.02, 0.025), band=(0.62, 0.56, 0.46)):
-    """Knitted stocking: v-stitch texture with a cream snowflake band."""
-    yy, xx = np.mgrid[0:Hh, 0:W]
-    cell = 16
-    lx, ly = (xx % cell) / cell, ((yy + (xx // (cell // 2) % 2) * 0) % cell) / cell
-    vst = 0.75 + 0.25 * np.clip(1 - np.abs(np.abs(lx - 0.5) * 2 - ly) * 2.2, 0, 1)
-    img = np.ones((Hh, W, 3)) * np.array(base)
-    bandm = (yy > Hh * 0.30) & (yy < Hh * 0.42)
-    pat = ((xx // cell + yy // cell) % 4 == 0) & bandm
-    img[bandm & ~pat] = np.array(band) * 0.4 + np.array(base) * 0.6
-    img[pat] = band
-    return img * vst[..., None]
-
-
-KNIT_R = save("knit_red", knit())
-KNIT_G = save("knit_green", knit(base=(0.02, 0.08, 0.04)))
-
-
-def wrap_paper():
-    """2x2 atlas: tartan, red with gold dots, kraft with red twine stripes, deep green with cream stars."""
-    T = 512
-    yy, xx = np.mgrid[0:T, 0:T]
-    tiles = []
-    # tartan
-    b = ((xx // 32) % 4 == 0) | ((yy // 32) % 4 == 0)
-    t1 = np.ones((T, T, 3)) * np.array([0.25, 0.02, 0.025])
-    t1[b] = np.array([0.02, 0.07, 0.04])
-    t1[((xx % 128) < 4) | ((yy % 128) < 4)] = np.array([0.55, 0.45, 0.2])
-    tiles.append(t1)
-    # red + gold dots
-    t2 = np.ones((T, T, 3)) * np.array([0.30, 0.012, 0.018])
-    d = (((xx + (yy // 48 % 2) * 24) % 48 - 24) ** 2 + (yy % 48 - 24) ** 2) < 36
-    t2[d] = np.array([0.75, 0.52, 0.2])
-    tiles.append(t2)
-    # kraft
-    k = 0.85 + 0.15 * fft_noise(T, T, 0.9, 1, 1, 11)
-    t3 = np.stack([k * 0.30, k * 0.17, k * 0.08], -1)
-    t3[(xx % 96) < 6] = np.array([0.32, 0.02, 0.03])
-    tiles.append(t3)
-    # green + cream stars (plus shapes)
-    t4 = np.ones((T, T, 3)) * np.array([0.015, 0.06, 0.035])
-    cx, cy = (xx + (yy // 64 % 2) * 32) % 64 - 32, yy % 64 - 32
-    t4[((np.abs(cx) < 2) & (np.abs(cy) < 10)) | ((np.abs(cy) < 2) & (np.abs(cx) < 10)) | ((np.abs(np.abs(cx) - np.abs(cy)) < 2) & (np.abs(cx) < 6))] = np.array([0.6, 0.55, 0.42])
-    tiles.append(t4)
-    top = np.concatenate(tiles[:2], 1)
-    bot = np.concatenate(tiles[2:], 1)
-    return np.concatenate([top, bot], 0)
-
-
-PAPER = save("gift_paper", wrap_paper())
-
-
-def night_backdrop(W=2048, Hh=1024):
-    """Painted view out of the window: moonlit sky, stars, ridgeline, two layers of snowy pines, snow field."""
-    yy, xx = np.mgrid[0:Hh, 0:W] / np.array([Hh, W])[:, None, None]
-    sky = lerp3((0.004, 0.008, 0.025), (0.035, 0.055, 0.09), yy ** 1.6)
-    mx, my = 0.28, 0.22
-    d = np.sqrt(((xx - mx) * 2) ** 2 + (yy - my) ** 2)
-    sky += np.array([0.30, 0.33, 0.40])[None, None] * np.exp(-d * 9)[..., None] * 0.5
-    sky[d < 0.035] = np.array([0.95, 0.93, 0.85])
-    g = np.random.default_rng(12)
-    for _ in range(900):
-        sx_, sy_ = g.integers(0, W), g.integers(0, int(Hh * 0.6))
-        sky[sy_, sx_] += g.uniform(0.15, 0.7)
-    img = sky
-
-    def ridge(base, amp, freq, seed):
-        n = fft_noise(W, 8, 1.6, freq, 1, seed)[0]
-        return base - amp * n
-
-    mtn = ridge(0.62, 0.18, 2.0, 13)
-    m = yy > mtn[None, :]
-    img[m] = lerp3((0.03, 0.045, 0.07), (0.10, 0.12, 0.16), np.clip((yy - mtn[None, :]) * 4, 0, 1))[m]
-    for layer, (base, height, col, snow, seed) in enumerate(((0.80, 0.16, (0.012, 0.02, 0.025), 0.12, 14),
-                                                             (0.92, 0.24, (0.005, 0.01, 0.012), 0.20, 15))):
-        g = np.random.default_rng(seed)
-        prof = np.full(W, 2.0)
-        n_trees = 70 if layer == 0 else 40
-        for _ in range(n_trees):
-            cx_ = g.uniform(0, 1)
-            hgt = height * g.uniform(0.5, 1.0)
-            wid = hgt * 0.32
-            xs = np.arange(W) / W
-            tri = base - hgt * np.clip(1 - np.abs(xs - cx_) / wid, 0, 1) ** 0.9
-            prof = np.minimum(prof, np.where(np.abs(xs - cx_) < wid, tri, 2.0))
-        prof = np.minimum(prof, base + 0.01 * fft_noise(W, 8, 1.2, 8, 1, seed)[0])
-        m = yy > prof[None, :]
-        shade = np.clip((yy - prof[None, :]) * 60, 0, 1)
-        tcol = lerp3(np.array(col) + snow, col, shade)
-        img[m] = tcol[m]
-    snowline = 0.93 + 0.01 * fft_noise(W, 8, 1.4, 3, 1, 16)[0]
-    m = yy > snowline[None, :]
-    img[m] = lerp3((0.20, 0.24, 0.32), (0.10, 0.12, 0.17), np.clip((yy - snowline[None, :]) * 12, 0, 1))[m]
+def load(name, noncolor=False):
+    img = bpy.data.images.load(os.path.join(TEX, name))
+    if noncolor:
+        img.colorspace_settings.name = 'Non-Color'
     return img
 
 
-BACKDROP = save("night_backdrop", night_backdrop())
-
-
-def frost(T=512):
-    yy, xx = np.mgrid[0:T, 0:T] / T
-    edge = np.minimum(np.minimum(xx, 1 - xx), np.minimum(yy, 1 - yy))
-    corner = np.minimum(np.hypot(xx, 1 - yy), np.hypot(1 - xx, 1 - yy))
-    n = fft_noise(T, T, 1.0, 1, 1, 17)
-    a = np.clip((0.16 - edge * 1.0 - corner * 0.35 + 0.08 * n) * 6, 0, 1) * 0.55
-    a += np.clip((0.12 - (1 - yy)) * 5, 0, 1) * 0.35  # snow drift line on the bottom rail
-    return np.ones((T, T, 3)) * 0.85, np.clip(a, 0, 1)
-
-
-fr_rgb, fr_a = frost()
+print("textures", flush=True)
+T_LOG = texset("log", CT.logs(), shrink_n=1)
+T_CHINK = texset("chink", CT.chinking())
+T_BOARD = texset("boards", CT.boards(), shrink_n=1)
+T_HEWN = texset("hewn", CT.hewn(), shrink_n=1)
+T_FIRE = texset("firewood", CT.firewood(), shrink_n=1)
+T_STONE = texset("stone", CT.stone())
+T_GROUT = texset("grout", CT.grout())
+T_RUG = texset("rug", CT.nordic_rug(), shrink_n=2, shrink_a=0)
+_kr = CT.knit()
+_kg = CT.knit(base=(0.02, 0.075, 0.04))
+KNIT_R = save("knit_red", _kr["albedo"])
+KNIT_G = save("knit_green", _kg["albedo"])
+KNIT_N = save("knit_normal", _kr["normal"], noncolor=True)
+T_PAPER = texset("gift_paper", CT.wrap_paper())
+fr_rgb, fr_a = CT.frost()
 FROST = save("frost", fr_rgb, alpha=fr_a)
+LAYOUT = json.load(open(os.path.join(TEX, "outdoor_layout.json")))
+SKY_IMG = load("outdoor_sky.png")
+GROUND_IMG = load("outdoor_ground.png")
+CARDS_IMG = load("outdoor_cards.png")
 
 
 # --------------------------------------------------------------------------- materials
-def mat(name, color=(0.5, 0.5, 0.5), rough=0.6, metal=0.0, albedo=None, normal=None, nstr=1.0, emit=None,
-        estr=0.0, alpha=None, vcol=False):
+def mat(name, color=(0.5, 0.5, 0.5), rough=0.6, metal=0.0, tex=None, nstr=1.0, emit=None, estr=0.0, alpha=None,
+        vcol=False, double=False, spec=0.5):
     m = bpy.data.materials.new(name)
     nt = m.node_tree
     b = nt.nodes["Principled BSDF"]
     b.inputs["Base Color"].default_value = (*color, 1)
     b.inputs["Roughness"].default_value = rough
     b.inputs["Metallic"].default_value = metal
-    if albedo:
+    b.inputs["Specular IOR Level"].default_value = spec
+    base_sock = None
+    if tex and tex.get("albedo"):
         t = nt.nodes.new("ShaderNodeTexImage")
-        t.image = albedo
-        nt.links.new(t.outputs["Color"], b.inputs["Base Color"])
+        t.image = tex["albedo"]
+        base_sock = t.outputs["Color"]
         if alpha == "tex":
             nt.links.new(t.outputs["Alpha"], b.inputs["Alpha"])
-    if normal:
+    if vcol:
+        ca = nt.nodes.new("ShaderNodeVertexColor")
+        ca.layer_name = "Col"
+        if base_sock is None:
+            base_sock = ca.outputs["Color"]
+        else:
+            mx = nt.nodes.new("ShaderNodeMix")
+            mx.data_type = 'RGBA'
+            mx.blend_type = 'MULTIPLY'
+            mx.inputs[0].default_value = 1.0
+            nt.links.new(base_sock, next(s for s in mx.inputs if s.identifier == 'A_Color'))
+            nt.links.new(ca.outputs["Color"], next(s for s in mx.inputs if s.identifier == 'B_Color'))
+            base_sock = next(s for s in mx.outputs if s.identifier == 'Result_Color')
+    if base_sock is not None:
+        nt.links.new(base_sock, b.inputs["Base Color"])
+    if tex and tex.get("normal"):
         t = nt.nodes.new("ShaderNodeTexImage")
-        t.image = normal
+        t.image = tex["normal"]
         nm = nt.nodes.new("ShaderNodeNormalMap")
         nm.inputs["Strength"].default_value = nstr
         nt.links.new(t.outputs["Color"], nm.inputs["Color"])
         nt.links.new(nm.outputs["Normal"], b.inputs["Normal"])
+    if tex and tex.get("rough"):
+        t = nt.nodes.new("ShaderNodeTexImage")
+        t.image = tex["rough"]
+        sp = nt.nodes.new("ShaderNodeSeparateColor")
+        nt.links.new(t.outputs["Color"], sp.inputs[0])
+        nt.links.new(sp.outputs["Green"], b.inputs["Roughness"])
+        nt.links.new(sp.outputs["Blue"], b.inputs["Metallic"])
     if emit is not None:
         b.inputs["Emission Color"].default_value = (*emit, 1)
         b.inputs["Emission Strength"].default_value = estr
-        if albedo and estr:
-            nt.links.new(nt.nodes["Image Texture"].outputs["Color"], b.inputs["Emission Color"])
     if isinstance(alpha, float):
         b.inputs["Alpha"].default_value = alpha
+    m.use_backface_culling = not double
+    return m
+
+
+def unlit(name, img, clip=False):
+    """KHR_materials_unlit (exporter: Mix(Is Camera Ray) -> Emission(colour)), optional alpha clip."""
+    m = bpy.data.materials.new(name)
+    nt = m.node_tree
+    nt.nodes.clear()
+    out = nt.nodes.new("ShaderNodeOutputMaterial")
+    t = nt.nodes.new("ShaderNodeTexImage")
+    t.image = img
+    t.extension = 'EXTEND'
+    em = nt.nodes.new("ShaderNodeEmission")
+    nt.links.new(t.outputs["Color"], em.inputs["Color"])
+    lp = nt.nodes.new("ShaderNodeLightPath")
+    tr = nt.nodes.new("ShaderNodeBsdfTransparent")
+    mx = nt.nodes.new("ShaderNodeMixShader")
+    nt.links.new(lp.outputs["Is Camera Ray"], mx.inputs[0])
+    nt.links.new(tr.outputs[0], mx.inputs[1])
+    nt.links.new(em.outputs[0], mx.inputs[2])
+    if clip:
+        rd = nt.nodes.new("ShaderNodeMath")
+        rd.operation = 'ROUND'
+        nt.links.new(t.outputs["Alpha"], rd.inputs[0])
+        tr2 = nt.nodes.new("ShaderNodeBsdfTransparent")
+        mx2 = nt.nodes.new("ShaderNodeMixShader")
+        nt.links.new(rd.outputs[0], mx2.inputs[0])
+        nt.links.new(tr2.outputs[0], mx2.inputs[1])
+        nt.links.new(mx.outputs[0], mx2.inputs[2])
+        nt.links.new(mx2.outputs[0], out.inputs["Surface"])
+    else:
+        nt.links.new(mx.outputs[0], out.inputs["Surface"])
+    m.use_backface_culling = False
     return m
 
 
 M = dict(
-    log=mat("LogWood", albedo=LOG_ALB, normal=LOG_NRM, rough=0.72),
-    chink=mat("Chinking", albedo=CHINK_ALB, rough=0.95),
-    floor=mat("FloorPlanks", albedo=FLOOR_ALB, normal=FLOOR_NRM, rough=0.42),
-    ceiling=mat("CeilingPlanks", albedo=FLOOR_ALB, normal=FLOOR_NRM, rough=0.8),
-    stone=mat("FieldStone", albedo=STONE_ALB, normal=STONE_NRM, nstr=1.2, rough=0.85),
-    mortar=mat("Mortar", albedo=MORTAR_ALB, rough=0.95),
-    soot=mat("Soot", color=(0.012, 0.010, 0.009), rough=0.95),
-    mantel=mat("MantelBeam", albedo=MANTEL_ALB, normal=LOG_NRM, rough=0.55),
-    bark=mat("FirewoodBark", color=(0.05, 0.035, 0.022), rough=0.9, albedo=None, normal=LOG_NRM),
-    endgrain=mat("FirewoodEnd", color=(0.36, 0.24, 0.12), rough=0.8),
+    log=mat("LogWall", tex=T_LOG, nstr=1.0, vcol=True),
+    chink=mat("ChinkMortar", tex=T_CHINK, nstr=1.0),
+    floor=mat("FloorBoards", tex=T_BOARD, nstr=0.8, vcol=True),
+    ceiling=mat("CeilingBoards", tex=T_BOARD, nstr=0.8, vcol=True),
+    hewn=mat("HewnWood", tex=T_HEWN, nstr=1.0),
+    stone=mat("Fieldstone", tex=T_STONE, nstr=1.2, vcol=True),
+    grout=mat("StoneGrout", tex=T_GROUT, nstr=1.0, vcol=True),
+    firewood=mat("Firewood", tex=T_FIRE, nstr=1.0, vcol=True),
     embers=mat("Embers", color=(0.05, 0.02, 0.01), rough=0.9, emit=(1.0, 0.32, 0.06), estr=4.0),
-    iron=mat("Iron", color=(0.02, 0.02, 0.02), rough=0.55, metal=0.9),
-    frame=mat("WindowFrame", albedo=MANTEL_ALB, normal=LOG_NRM, rough=0.6),
+    iron=mat("Iron", color=(0.025, 0.024, 0.023), rough=0.5, metal=0.85),
     glass=mat("WindowGlass", color=(0.6, 0.7, 0.8), rough=0.04, alpha=0.08),
-    frost=mat("Frost", albedo=FROST, rough=0.6, alpha="tex"),
-    backdrop=mat("NightBackdrop", albedo=BACKDROP, rough=1.0, emit=(1, 1, 1), estr=1.0),
-    snow=mat("Snow", color=(0.75, 0.80, 0.9), rough=0.7),
-    pine=mat("PineSilhouette", color=(0.01, 0.022, 0.016), rough=0.9),
-    rug=mat("NordicRug", albedo=RUG_ALB, rough=0.95),
-    paper=mat("GiftPaper", albedo=PAPER, rough=0.5),
-    ribbon_gold=mat("Ribbon_Gold", color=(0.85, 0.62, 0.28), rough=0.3, metal=0.6),
-    ribbon_red=mat("Ribbon_Red", color=(0.30, 0.01, 0.02), rough=0.35),
-    ribbon_cream=mat("Ribbon_Cream", color=(0.70, 0.64, 0.52), rough=0.35),
-    knit_r=mat("Knit_Red", albedo=KNIT_R, rough=0.95),
-    knit_g=mat("Knit_Green", albedo=KNIT_G, rough=0.95),
-    cuff=mat("Cuff_Wool", color=(0.75, 0.72, 0.66), rough=1.0),
-    candle=mat("CandleWax", color=(0.80, 0.72, 0.58), rough=0.5),
-    brass=mat("Brass", color=(0.78, 0.56, 0.28), rough=0.3, metal=1.0),
+    frost=mat("Frost", tex=dict(albedo=FROST), rough=0.6, alpha="tex", double=True, emit=(0.55, 0.62, 0.75), estr=0.12),
+    snow=mat("SillSnow", color=(0.80, 0.84, 0.92), rough=0.65),
+    rug=mat("NordicRug", tex=T_RUG, nstr=1.0, double=True),
+    paper=mat("GiftPaper", tex=T_PAPER, nstr=0.8),
+    ribbon_gold=mat("Ribbon_Gold", color=(0.80, 0.58, 0.26), rough=0.3, metal=0.6, double=True),
+    ribbon_red=mat("Ribbon_Red", color=(0.28, 0.01, 0.018), rough=0.35, double=True),
+    ribbon_cream=mat("Ribbon_Cream", color=(0.66, 0.60, 0.48), rough=0.35, double=True),
+    knit_r=mat("Knit_Red", tex=dict(albedo=KNIT_R, normal=KNIT_N), rough=0.95),
+    knit_g=mat("Knit_Green", tex=dict(albedo=KNIT_G, normal=KNIT_N), rough=0.95),
+    cuff=mat("Cuff_Wool", color=(0.72, 0.69, 0.62), rough=1.0, tex=dict(normal=KNIT_N), nstr=0.6),
+    candle=mat("CandleWax", color=(0.78, 0.70, 0.56), rough=0.45),
+    flame=mat("LanternFlame", color=(0.0, 0.0, 0.0), rough=1.0, emit=(1.0, 0.55, 0.18), estr=6.0),
+    sky=unlit("Outside_Sky", SKY_IMG),
+    ground=unlit("Outside_Ground", GROUND_IMG),
+    cards=unlit("Outside_Trees", CARDS_IMG, clip=True),
+    glow=mat("Outside_Glow", color=(0, 0, 0), rough=1.0, emit=(1.0, 0.93, 0.80), estr=5.0),
+    lampglow=mat("Outside_LampGlow", color=(0, 0, 0), rough=1.0, emit=(1.0, 0.62, 0.30), estr=7.0),
 )
 for k in ("glass", "frost"):
     M[k].surface_render_method = 'BLENDED'
-M["frost"].use_backface_culling = False
 
 
 def mesh(name, verts, faces, uvs=None, cols=None, smooth=True, material=None, recalc=False):
@@ -363,7 +266,7 @@ def mesh(name, verts, faces, uvs=None, cols=None, smooth=True, material=None, re
         me.loops.foreach_get("vertex_index", li)
         uvl.data.foreach_set("uv", np.asarray(uvs, np.float32)[li].ravel())
     if cols is not None:
-        ca = me.color_attributes.new("Col", 'FLOAT_COLOR', 'POINT')
+        ca = me.color_attributes.new("Col", 'BYTE_COLOR', 'POINT')  # exported as normalised uint16
         a = np.ones((len(cols), 4), np.float32)
         a[:, :3] = cols
         ca.data.foreach_set("color", a.ravel())
@@ -382,29 +285,46 @@ def mesh(name, verts, faces, uvs=None, cols=None, smooth=True, material=None, re
 
 
 class Builder:
-    """Accumulates geometry for one merged mesh."""
+    """Accumulates geometry for one merged mesh (per-vertex uv + colour)."""
 
     def __init__(self):
         self.v, self.f, self.uv, self.c = [], [], [], []
 
-    def box(self, x0, x1, y0, y1, z0, z1, uvscale=1.0, col=None):
+    def quad_strip(self, rows, uvs, cols=None, flip=False):
+        """rows: list of lists of points (same length); faces between consecutive rows."""
         o = len(self.v)
+        n = len(rows[0])
+        for i, row in enumerate(rows):
+            for j, p in enumerate(row):
+                self.v.append(Vector(p))
+                self.uv.append(uvs[i][j])
+                self.c.append(cols[i][j] if cols else (1, 1, 1))
+        for i in range(len(rows) - 1):
+            for j in range(n - 1):
+                a = o + i * n + j
+                self.f.append((a, a + n, a + n + 1, a + 1) if flip else (a, a + 1, a + n + 1, a + n))
+
+    def box(self, x0, x1, y0, y1, z0, z1, uvscale=1.0, col=None, uvoff=(0, 0), vert=False):
+        su, sv = uvscale if isinstance(uvscale, tuple) else (uvscale, uvscale)
         P = [(x0, y0, z0), (x1, y0, z0), (x1, y1, z0), (x0, y1, z0), (x0, y0, z1), (x1, y0, z1), (x1, y1, z1), (x0, y1, z1)]
-        # unshared verts per face for clean planar uvs
         F = [(0, 3, 2, 1), (4, 5, 6, 7), (0, 1, 5, 4), (2, 3, 7, 6), (1, 2, 6, 5), (3, 0, 4, 7)]
         for f in F:
             pts = [Vector(P[i]) for i in f]
             n = (pts[1] - pts[0]).cross(pts[2] - pts[0])
             ax = max(range(3), key=lambda i: abs(n[i]))
             a, b = [i for i in range(3) if i != ax]
+            if ax != 2:  # side faces: u along the longer horizontal axis, v up
+                a, b = (0 if ax == 1 else 1), 2
+            if vert:  # grain runs up the piece
+                a, b = (2, 0 if ax == 1 else 1) if ax != 2 else (1, 0)
             base = len(self.v)
             for p in pts:
                 self.v.append(p)
-                self.uv.append((p[a] * uvscale, p[b] * uvscale))
+                self.uv.append((p[a] * su + uvoff[0], p[b] * sv + uvoff[1]))
                 self.c.append(col or (1, 1, 1))
             self.f.append(tuple(range(base, base + 4)))
 
-    def cyl(self, a, b, r, sides=12, uvlen=1.2, caps=True, rfn=None, col=None):
+    def cyl(self, a, b, r, sides=12, uvlen=1.2, caps=True, rfn=None, col=None, uvrect=None, cap_uv=None, seg_len=0.4):
         a, b = Vector(a), Vector(b)
         d = (b - a)
         L = d.length
@@ -412,242 +332,696 @@ class Builder:
         ref = UP if abs(T.z) < 0.9 else Vector((1, 0, 0))
         N = T.cross(ref).normalized()
         B = T.cross(N)
-        segs = max(1, int(L / 0.4))
+        segs = max(1, int(L / seg_len))
         o = len(self.v)
+        u0, v0, du, dv = uvrect or (0, 0, 1, 1)
         for i in range(segs + 1):
             s = i / segs
             for k in range(sides + 1):
                 ang = 2 * math.pi * k / sides
                 rr = r * (rfn(s, ang) if rfn else 1)
                 self.v.append(a + d * s + (N * math.cos(ang) + B * math.sin(ang)) * rr)
-                self.uv.append((s * L / uvlen, k / sides))
+                self.uv.append((u0 + s * L / uvlen, v0 + dv * k / sides))
                 self.c.append(col or (1, 1, 1))
         for i in range(segs):
             for k in range(sides):
                 p = o + i * (sides + 1) + k
-                self.f.append((p, p + sides + 1, p + sides + 2, p + 1))
+                self.f.append((p, p + 1, p + sides + 2, p + sides + 1))
         if caps:
             for end, s in ((a, 0), (b, 1)):
                 c0 = len(self.v)
+                cu, cv, cr = cap_uv(s) if cap_uv else (0.5, 0.5, 0.0)
                 self.v.append(end)
-                self.uv.append((0.5, 0.5))
+                self.uv.append((cu, cv))
                 self.c.append(col or (1, 1, 1))
-                ring = [o + (0 if s == 0 else segs) * (sides + 1) + k for k in range(sides)]
+                ring = []
+                for k in range(sides):
+                    ang = 2 * math.pi * k / sides
+                    q = self.v[o + (0 if s == 0 else segs) * (sides + 1) + k]
+                    self.v.append(q.copy())
+                    self.uv.append((cu + math.cos(ang) * cr, cv + math.sin(ang) * cr))
+                    self.c.append(col or (1, 1, 1))
+                    ring.append(len(self.v) - 1)
                 for k in range(sides):
                     f = (c0, ring[(k + 1) % sides], ring[k]) if s == 0 else (c0, ring[k], ring[(k + 1) % sides])
                     self.f.append(f)
 
-    def blob(self, c, size, e=0.25, nu=10, nv=6, col=None, jitter=0.0):
-        """Rounded box / pebble (superellipsoid)."""
+    def blob(self, c, size, e=0.25, nu=10, nv=6, col=None, jitter=0.0, uvmode="sphere", uvs=1.0, uvoff=(0, 0),
+             back_flat=None, nfreq=12, lon=None):
+        """Rounded box / pebble (superellipsoid). uvmode 'planar_xz' / 'planar_yz' for stones."""
         o = len(self.v)
         sx, sy, sz = size
         ph = rng.random() * 9
+        sg = lambda x: math.copysign(abs(x) ** e, x)
         for i in range(nv + 1):
             th = -math.pi / 2 + math.pi * i / nv
             for k in range(nu):
-                fi = 2 * math.pi * k / nu
+                fi = 2 * math.pi * k / nu if lon is None else lon[0] + (lon[1] - lon[0]) * k / (nu - 1)
                 ct, st_ = math.cos(th), math.sin(th)
                 cf, sf = math.cos(fi), math.sin(fi)
-                sg = lambda x: math.copysign(abs(x) ** e, x)
                 p = Vector((sg(ct) * sg(cf) * sx / 2, sg(ct) * sg(sf) * sy / 2, sg(st_) * sz / 2))
-                p *= 1 + jitter * noise.noise(p * 12 + Vector((ph, 0, 0)))
-                self.v.append(Vector(c) + p)
-                self.uv.append((k / nu + ph, i / nv))
-                self.c.append(col or (1, 1, 1))
+                if jitter:
+                    q = p * nfreq + Vector((ph, ph * 0.7, 0))
+                    p *= 1 + jitter * (noise.noise(q) + 0.5 * noise.noise(q * 2.3))
+                if back_flat is not None:  # flatten the half hidden in mortar
+                    ax, sgn = back_flat
+                    if p[ax] * sgn > 0:
+                        p[ax] *= 0.35
+                w = Vector(c) + p
+                self.v.append(w)
+                if uvmode == "planar_xz":
+                    self.uv.append((w.x * uvs + uvoff[0], w.z * uvs + uvoff[1]))
+                elif uvmode == "planar_yz":
+                    self.uv.append((w.y * uvs + uvoff[0], w.z * uvs + uvoff[1]))
+                elif uvmode == "planar_xy":
+                    self.uv.append((w.x * uvs + uvoff[0], w.y * uvs + uvoff[1]))
+                else:
+                    self.uv.append((k / nu + ph, i / nv))
+                self.c.append(col(w) if callable(col) else (col or (1, 1, 1)))
         for i in range(nv):
-            for k in range(nu):
+            for k in range(nu if lon is None else nu - 1):
                 k2 = (k + 1) % nu
                 a = o + i * nu
                 b = o + (i + 1) * nu
                 self.f.append((a + k, a + k2, b + k2, b + k))
+
+    def extend(self, other, matrix=None):
+        o = len(self.v)
+        for p in other.v:
+            self.v.append(matrix @ p if matrix else p)
+        self.uv += other.uv
+        self.c += other.c
+        self.f += [tuple(i + o for i in f) for f in other.f]
 
     def build(self, name, material, smooth=True, cols=False, recalc=False, parent=ROOT_OB):
         me = mesh(name, self.v, self.f, self.uv, self.c if cols else None, smooth, material, recalc)
         return add(name, me, parent=parent)
 
 
+def bevel_object(ob, offset, segments=1, weld=True, subdiv=0, displace=0.0, dfreq=6.0, angle=0.6):
+    """Weld (keeping per-face UVs), bevel the sharp edges, optionally subdivide + displace (hand-made look)."""
+    bm = bmesh.new()
+    bm.from_mesh(ob.data)
+    if weld:
+        bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=1e-5)
+    edges = [e for e in bm.edges if e.is_manifold and e.calc_face_angle(0) > angle]
+    if offset > 0 and edges:
+        bmesh.ops.bevel(bm, geom=edges, offset=offset, segments=segments, profile=0.5, affect='EDGES',
+                        clamp_overlap=True)
+    if subdiv:
+        bmesh.ops.subdivide_edges(bm, edges=bm.edges[:], cuts=subdiv, use_grid_fill=True)
+    if displace:
+        bm.normal_update()
+        for v in bm.verts:
+            n = noise.noise(v.co * dfreq + Vector((3.1, 1.7, 0.3)))
+            n2 = noise.noise(v.co * dfreq * 3.1)
+            v.co += v.normal * displace * (n + 0.35 * n2)
+    bm.to_mesh(ob.data)
+    bm.free()
+    for p in ob.data.polygons:
+        p.use_smooth = True
+    ob.data.update()
+
+
 # --------------------------------------------------------------------------- log walls
 print("walls", flush=True)
+ARC = math.radians(108)      # visible arc each side of the inward normal (the rest hides in the chinking)
+ARC_N = 12
+LOG_U = 2.9                  # metres of log per texture repeat
 
 
-def log_wall(axis, coord, lo, hi, holes, z_off, name):
-    """Logs along `axis` ('x' or 'y') at the given wall coordinate; holes = [(a0, a1, z0, z1)]."""
-    bl = Builder()
-    n = int(CEIL / LOG_STEP) + 1
-    sign = 1 if coord > 0 else -1
-    for i in range(n):
-        zc = LOG_R * 0.9 + i * LOG_STEP + z_off
-        if zc - LOG_R > CEIL:
-            break
-        spans = [(lo, hi)]
-        for a0, a1, z0, z1 in holes:
-            if z0 - LOG_R * 0.5 < zc < z1 + LOG_R * 0.5:
-                new = []
-                for s0, s1 in spans:
-                    if s1 <= a0 or s0 >= a1:
-                        new.append((s0, s1))
-                    else:
-                        if s0 < a0:
-                            new.append((s0, a0))
-                        if s1 > a1:
-                            new.append((a1, s1))
-                spans = new
-        r = LOG_R * rng.uniform(0.93, 1.07)
-        ph = rng.random() * 50
-        rfn = lambda s, ang, ph=ph: 1 + 0.035 * noise.noise(Vector((s * 6, ang, ph))) + 0.02 * math.sin(ang * 3 + ph)
-        for s0, s1 in spans:
-            off = coord + sign * r * 0.5
-            if axis == 'x':
-                a, b = (s0, off, zc), (s1, off, zc)
-            else:
-                a, b = (off, s0, zc), (off, s1, zc)
-            bl.cyl(a, b, r, 14, uvlen=1.3 + rng.uniform(-0.2, 0.2), rfn=rfn)
-    bl.build(name, M["log"])
-    # chinking: flat lime strip just behind the logs, cut around openings
-    ch = Builder()
-    t = 0.06
-    pieces = [(lo, hi, 0, CEIL)]
+def wall_spans(lo, hi, holes, zc, pad):
+    spans = [(lo, hi)]
     for a0, a1, z0, z1 in holes:
-        pieces = [q for p_ in pieces for q in (
-            [p_] if p_[1] <= a0 or p_[0] >= a1 else
-            [(p_[0], a0, p_[2], p_[3]), (a1, p_[1], p_[2], p_[3]), (a0, a1, p_[2], z0), (a0, a1, z1, p_[3])])
-            if q[1] > q[0] and q[3] > q[2]]
-    for u0, u1, w0, w1 in pieces:
+        if z0 - pad < zc < z1 + pad:
+            new = []
+            for s0, s1 in spans:
+                if s1 <= a0 or s0 >= a1:
+                    new.append((s0, s1))
+                else:
+                    if s0 < a0:
+                        new.append((s0, a0))
+                    if s1 > a1:
+                        new.append((a1, s1))
+            spans = new
+    return spans
+
+
+def log_wall(axis, coord, lo, hi, holes, z_off, name, logs_b, chink_b):
+    """Peeled logs along `axis` ('x' or 'y') at wall coordinate `coord`; holes = [(a0, a1, z0, z1)]."""
+    sign = 1 if coord > 0 else -1
+    inward = -sign  # direction (along the wall normal axis) toward the room
+    logs = []
+    i = 0
+    while True:
+        zc = LR * 0.92 + i * LOG_STEP + z_off
+        if zc - LR > CEIL:
+            break
+        r = LR * rng.uniform(0.94, 1.07)
+        logs.append(dict(zc=zc, r=r, spans=wall_spans(lo, hi, holes, zc, LR * 0.6), ph=rng.random() * 50,
+                         row=rng.randrange(4), uoff=rng.random(), flip=rng.random() < 0.5,
+                         tint=(rng.uniform(0.84, 1.12), rng.uniform(0.95, 1.04), rng.uniform(0.92, 1.06)),
+                         bow=rng.uniform(-0.018, 0.018), taper=rng.uniform(-0.06, 0.06)))
+        i += 1
+    cpos = coord + sign * LOG_R * 0.5  # log centre plane
+
+    def P(t, w, z):  # t along the wall, w toward the room from the centre plane
         if axis == 'x':
-            ch.box(u0, u1, coord + sign * LOG_R * 0.55, coord + sign * (LOG_R * 0.55 + t), w0, w1, 1.0)
-        else:
-            ch.box(coord + sign * LOG_R * 0.55, coord + sign * (LOG_R * 0.55 + t), u0, u1, w0, w1, 1.0)
-    ch.build(name + "_Chinking", M["chink"], smooth=False)
+            return Vector((t, cpos + inward * w, z))
+        return Vector((cpos + inward * w, t, z))
+
+    span_len = hi - lo
+    flip = (axis == 'x' and inward < 0) or (axis == 'y' and inward > 0)
+    for L in logs:
+        zc, r, ph = L["zc"], L["r"], L["ph"]
+        for s0, s1 in L["spans"]:
+            n_len = max(2, int((s1 - s0) / 0.2))
+            rows, uvs, cols = [], [], []
+            for k in range(n_len + 1):
+                t = s0 + (s1 - s0) * k / n_len
+                tt = (t - lo) / span_len
+                rad = r * (1 + L["taper"] * (tt - 0.5) + 0.03 * noise.noise(Vector((t * 1.3, ph, 0.5)))
+                           + 0.012 * noise.noise(Vector((t * 6.0, ph, 2.5))))
+                sag = L["bow"] * math.sin(math.pi * tt)
+                ao_end = 0.72 + 0.28 * smoothstep(0.0, 0.45, min(t - lo, hi - t) - 0.2)
+                row, uv, cl = [], [], []
+                u = (t / LOG_U + L["uoff"]) * (-1 if L["flip"] else 1)
+                for j in range(ARC_N + 1):
+                    a = -ARC + 2 * ARC * j / ARC_N
+                    w = math.cos(a) * rad
+                    z = zc + sag + math.sin(a) * rad * 0.97
+                    row.append(P(t, w, z))
+                    vv = (L["row"] + 0.02 + 0.96 * j / ARC_N) / 4
+                    uv.append((u, 1 - vv))
+                    shade = 0.8 + 0.2 * math.cos(a * 0.8)  # a little darker where it turns into the chinking
+                    cl.append(tuple(c * ao_end * shade for c in L["tint"]))
+                rows.append(row)
+                uvs.append(uv)
+                cols.append(cl)
+            logs_b.quad_strip(rows, uvs, cols, flip=flip)
+    # chinking between consecutive logs, a slightly concave trowelled strip
+    for A, B in zip(logs[:-1], logs[1:]):
+        spans = []
+        for a0, a1 in A["spans"]:
+            for b0, b1 in B["spans"]:
+                s0, s1 = max(a0, b0), min(a1, b1)
+                if s1 - s0 > 0.05:
+                    spans.append((s0, s1))
+        for s0, s1 in spans:
+            n_len = max(2, int((s1 - s0) / 0.3))
+            rows, uvs = [], []
+            ang = math.radians(48)
+            for k in range(n_len + 1):
+                t = s0 + (s1 - s0) * k / n_len
+                p0 = (math.cos(ang) * A["r"] * 0.9, A["zc"] + math.sin(ang) * A["r"] * 0.9)
+                p2 = (math.cos(ang) * B["r"] * 0.9, B["zc"] - math.sin(ang) * B["r"] * 0.9)
+                p1 = (0.03 + 0.01 * noise.noise(Vector((t * 2, A["ph"], 1))), (p0[1] + p2[1]) / 2)
+                row, uv = [], []
+                for j in range(5):
+                    q = j / 4
+                    w = (1 - q) ** 2 * p0[0] + 2 * (1 - q) * q * p1[0] + q * q * p2[0]
+                    z = (1 - q) ** 2 * p0[1] + 2 * (1 - q) * q * p1[1] + q * q * p2[1]
+                    row.append(P(t, w, z))
+                    uv.append((t / 2.0, q))
+                rows.append(row)
+                uvs.append(uv)
+            chink_b.quad_strip(rows, uvs, flip=flip)
 
 
-log_wall('x', BACK_Y, -ROOM_X - 0.32, ROOM_X + 0.32, [(WIN["x0"], WIN["x1"], WIN["z0"], WIN["z1"])], 0.0, "Wall_Back")
-log_wall('y', -ROOM_X, FRONT_Y, BACK_Y + 0.32, [], LOG_STEP / 2, "Wall_Left")
-log_wall('y', ROOM_X, FRONT_Y, BACK_Y + 0.32, [], LOG_STEP / 2, "Wall_Right")
+LOGS_B, CHINK_B = Builder(), Builder()
+log_wall('x', BACK_Y, -ROOM_X - 0.32, ROOM_X + 0.32, [(WIN["x0"], WIN["x1"], WIN["z0"], WIN["z1"]),
+                                                     (FIRE["x0"] + 0.05, FIRE["x1"] - 0.05, -1, CEIL + 1)],
+         0.0, "Wall_Back", LOGS_B, CHINK_B)
+log_wall('y', -ROOM_X, FRONT_Y, BACK_Y + 0.32, [], LOG_STEP / 2, "Wall_Left", LOGS_B, CHINK_B)
+log_wall('y', ROOM_X, FRONT_Y, BACK_Y + 0.32, [], LOG_STEP / 2, "Wall_Right", LOGS_B, CHINK_B)
+# backing behind the logs (never seen, but keeps light from leaking through any crack)
+bk = Builder()
+for (bx0, bx1, bz0, bz1) in ((-ROOM_X - 0.4, WIN["x0"] - 0.1, 0, CEIL), (WIN["x1"] + 0.1, ROOM_X + 0.4, 0, CEIL),
+                           (WIN["x0"] - 0.1, WIN["x1"] + 0.1, 0, WIN["z0"] - 0.08),
+                           (WIN["x0"] - 0.1, WIN["x1"] + 0.1, WIN["z1"] + 0.1, CEIL)):
+    bk.box(bx0, bx1, BACK_Y + 0.26, BACK_Y + 0.3, bz0, bz1, 1)
+bk.box(-ROOM_X - 0.3, -ROOM_X - 0.26, FRONT_Y, BACK_Y + 0.3, 0, CEIL, 1)
+bk.box(ROOM_X + 0.26, ROOM_X + 0.3, FRONT_Y, BACK_Y + 0.3, 0, CEIL, 1)
+CHINK_B.extend(bk)
+LOGS_B.build("LogWalls", M["log"], cols=True)
+CHINK_B.build("Chinking", M["chink"], smooth=True)
 
-# floor + ceiling
+# floor + ceiling: subdivided so vertex colour can carry AO against the walls and a worn path
+print("floor", flush=True)
 fl = Builder()
-fl.box(-ROOM_X - 0.2, ROOM_X + 0.2, FRONT_Y - 4, BACK_Y + 0.2, -0.05, 0.0, 1 / 2.2)
-fl.build("Floor", M["floor"], smooth=False)
+xs = np.linspace(-ROOM_X - 0.2, ROOM_X + 0.2, 33)
+ys = np.linspace(FRONT_Y - 4, BACK_Y + 0.2, 41)
+rows, uvs, cols = [], [], []
+for y in ys:
+    row, uv, cl = [], [], []
+    for x in xs:
+        d_wall = min(ROOM_X - abs(x), BACK_Y - y)
+        ao = 0.62 + 0.38 * smoothstep(0.0, 0.7, d_wall)
+        path = math.exp(-((x - 0.6) / 1.1) ** 2) * smoothstep(-3.5, -0.5, y) * (1 - smoothstep(1.0, 1.8, y))
+        dust = 0.93 + 0.07 * noise.noise(Vector((x * 0.6, y * 0.6, 4.0)))
+        k = ao * dust * (1 + 0.10 * path)
+        row.append((x, y, 0.0))
+        uv.append((x / 3.0, y / 3.0))
+        cl.append((k, k * 0.985, k * 0.97))
+    rows.append(row)
+    uvs.append(uv)
+    cols.append(cl)
+fl.quad_strip(rows, uvs, cols)
+fl.build("Floor", M["floor"], smooth=False, cols=True)
+
 ce = Builder()
-ce.box(-ROOM_X - 0.2, ROOM_X + 0.2, FRONT_Y - 4, BACK_Y + 0.2, CEIL, CEIL + 0.05, 1 / 2.2)
-for yb in (-2.2, -0.2, 1.8):
-    ce.box(-ROOM_X, ROOM_X, yb - 0.11, yb + 0.11, CEIL - 0.26, CEIL, 1 / 1.3)
-ce.build("Ceiling", M["ceiling"], smooth=False)
+xs = np.linspace(-ROOM_X - 0.2, ROOM_X + 0.2, 17)
+ys = np.linspace(FRONT_Y - 4, BACK_Y + 0.2, 21)
+rows, uvs, cols = [], [], []
+for y in ys[::-1]:
+    row, uv, cl = [], [], []
+    for x in xs:
+        d_wall = min(ROOM_X - abs(x), BACK_Y - y)
+        k = 0.55 * (0.7 + 0.3 * smoothstep(0, 0.8, d_wall))
+        row.append((x, y, CEIL))
+        uv.append((y / 3.0 + 0.37, x / 3.0))  # boards run across the room
+        cl.append((k, k, k))
+    rows.append(row)
+    uvs.append(uv)
+    cols.append(cl)
+ce.quad_strip(rows, uvs, cols)
+ce.build("Ceiling", M["ceiling"], smooth=False, cols=True)
+
+hw = Builder()  # hewn beams + rafters across the ceiling
+for i, yb in enumerate((-2.2, -0.2, 1.8)):
+    hw.box(-ROOM_X - 0.1, ROOM_X + 0.1, yb - 0.115, yb + 0.115, CEIL - 0.27, CEIL + 0.01, (1 / 2.2, 1 / 1.1),
+           uvoff=(rng.random(), rng.random()))
+beams = hw.build("Beams", M["hewn"], smooth=True)
+bevel_object(beams, 0.018, 2, subdiv=0)
 
 # --------------------------------------------------------------------------- fireplace
 print("fireplace", flush=True)
 FX0, FX1, FY = FIRE["x0"], FIRE["x1"], FIRE["front"]
 OX0, OX1, OZ0, OZ1 = FIRE["ox0"], FIRE["ox1"], FIRE["oz0"], FIRE["oz1"]
 HEARTH_Y, HEARTH_Z = 1.42, 0.16
-STONE_COLS = [(0.30, 0.28, 0.25), (0.36, 0.33, 0.29), (0.24, 0.23, 0.22), (0.33, 0.28, 0.22), (0.40, 0.38, 0.34),
-              (0.28, 0.25, 0.21)]
+STONE_COLS = [(0.30, 0.285, 0.26), (0.38, 0.35, 0.30), (0.22, 0.22, 0.225), (0.36, 0.29, 0.21), (0.44, 0.42, 0.38),
+              (0.27, 0.245, 0.21), (0.25, 0.26, 0.29), (0.42, 0.33, 0.25), (0.17, 0.165, 0.16), (0.33, 0.31, 0.27)]
+OPEN_C = Vector(((OX0 + OX1) / 2, FY, (OZ0 + OZ1) / 2))
 
-core = Builder()  # mortar behind the stones, leaving the firebox open
-core.box(FX0 + 0.02, OX0 - 0.03, FY + 0.03, BACK_Y + 0.05, HEARTH_Z, CEIL, 2.0)
-core.box(OX1 + 0.03, FX1 - 0.02, FY + 0.03, BACK_Y + 0.05, HEARTH_Z, CEIL, 2.0)
-core.box(OX0 - 0.03, OX1 + 0.03, FY + 0.03, BACK_Y + 0.05, OZ1 + 0.1, CEIL, 2.0)
-core.box(OX0 - 0.03, OX1 + 0.03, FY + 0.25, BACK_Y + 0.05, HEARTH_Z, OZ1 + 0.1, 2.0)
-core.build("Chimney_Mortar", M["mortar"], smooth=False)
 
-stones = Builder()
+def soot_at(p):
+    """0..1 soot from the firebox mouth (strong just above the opening, rising with the smoke)."""
+    if OX0 - 0.04 < p.x < OX1 + 0.04 and p.y > FY + 0.035 and p.z < OZ1 + 0.12:
+        return 0.93  # inside the firebox
+    dx = max(abs(p.x - OPEN_C.x) - (OX1 - OX0) / 2, 0.0)
+    dz_above = p.z - OZ1
+    if dz_above > -0.02:
+        s = math.exp(-dx / 0.09) * math.exp(-max(dz_above, 0) / 0.28)
+    else:
+        s = math.exp(-dx / 0.05) * 0.6
+    s *= 0.8 + 0.2 * noise.noise(p * 7.0)
+    return min(max(s, 0.0), 1.0)
+
+
+def stone_col_fn(base):
+    def f(p):
+        s = soot_at(p)
+        k = 1 - 0.88 * s
+        return (base[0] * k, base[1] * k, base[2] * k)
+    return f
 
 
 def stone_col():
     c = rng.choice(STONE_COLS)
-    j = rng.uniform(0.85, 1.12)
+    j = rng.uniform(0.75, 1.2)
     return tuple(min(1, x * j) for x in c)
 
 
-z = HEARTH_Z
-while z < CEIL - 0.05:
-    h = rng.uniform(0.13, 0.21)
-    x = FX0 + rng.uniform(-0.04, 0.02)
-    while x < FX1 - 0.03:
-        w = rng.uniform(0.16, 0.36)
-        x1 = min(x + w, FX1 + 0.02)
-        cx, cz = (x + x1) / 2, z + h / 2
-        in_open = OX0 - 0.02 < cx < OX1 + 0.02 and cz < OZ1 + 0.02
-        if not in_open and x1 - x > 0.06:
-            stones.blob((cx, FY - 0.005, cz), (x1 - x - 0.018, 0.09, h - 0.018), e=0.3, col=stone_col(), jitter=0.04)
-        x = x1
-    # side returns of the chimney breast
-    for sx in (FX0, FX1):
-        yv = FY + 0.02
-        while yv < BACK_Y - 0.02:
-            d = rng.uniform(0.15, 0.26)
-            y1 = min(yv + d, BACK_Y)
-            stones.blob((sx, (yv + y1) / 2, z + h / 2), (0.09, y1 - yv - 0.018, h - 0.018), e=0.3, col=stone_col(), jitter=0.04)
-            yv = y1
-    z += h
-# arch / lintel stone over the opening
-stones.blob(((OX0 + OX1) / 2, FY - 0.02, OZ1 + 0.07), (OX1 - OX0 + 0.16, 0.12, 0.16), e=0.25, col=(0.34, 0.31, 0.27), jitter=0.02)
-# raised hearth
-hx = FX0 - 0.2
-while hx < FX1 + 0.2:
-    w = rng.uniform(0.28, 0.5)
-    x1 = min(hx + w, FX1 + 0.2)
-    stones.blob(((hx + x1) / 2, (HEARTH_Y + FY + 0.1) / 2, HEARTH_Z / 2), (x1 - hx - 0.012, FY + 0.1 - HEARTH_Y, HEARTH_Z),
-                e=0.18, col=stone_col(), jitter=0.015)
-    hx = x1
+core = Builder()  # mortar behind the stones, leaving the firebox open
+for args in ((FX0 + 0.02, OX0 - 0.03, FY + 0.03, BACK_Y + 0.05, HEARTH_Z, CEIL),
+             (OX1 + 0.03, FX1 - 0.02, FY + 0.03, BACK_Y + 0.05, HEARTH_Z, CEIL),
+             (OX0 - 0.03, OX1 + 0.03, FY + 0.03, BACK_Y + 0.05, OZ1 + 0.1, CEIL),
+             (OX0 - 0.03, OX1 + 0.03, FY + 0.25, BACK_Y + 0.05, HEARTH_Z, OZ1 + 0.1),
+             (FX0 - 0.19, FX1 + 0.19, HEARTH_Y + 0.01, FY + 0.1, 0.0, HEARTH_Z - 0.035)):
+    core.box(*args, 2.0, uvoff=(rng.random(), rng.random()))
+core.c = [stone_col_fn((0.42, 0.40, 0.37))(p) for p in core.v]
+# ash bed on the firebox floor
+ash = Builder()
+ash.blob((OPEN_C.x, FY + 0.12, OZ0 - 0.005), (OX1 - OX0 - 0.04, 0.32, 0.035), e=0.5, nu=16, nv=5, jitter=0.12,
+         uvmode="planar_xy", uvs=2.0, col=(0.36, 0.34, 0.32), nfreq=9)
+core.extend(ash)
+core.build("Chimney_Mortar", M["grout"], smooth=False, cols=True)
+
+stones = Builder()
+
+
+def clip_poly(poly, a, n, off=0.0):
+    """Keep the part of convex polygon `poly` where (p - a) . n >= off (Sutherland-Hodgman)."""
+    out = []
+    m = len(poly)
+    for i in range(m):
+        p, q = poly[i], poly[(i + 1) % m]
+        dp = (p[0] - a[0]) * n[0] + (p[1] - a[1]) * n[1] - off
+        dq = (q[0] - a[0]) * n[0] + (q[1] - a[1]) * n[1] - off
+        if dp >= 0:
+            out.append(p)
+        if (dp >= 0) != (dq >= 0):
+            t = dp / (dp - dq)
+            out.append((p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t))
+    return out
+
+
+def rubble(rect, spacing, holes=(), seed=0):
+    """Random-rubble masonry layout: Voronoi cells of jittered seeds inside rect (u0, u1, w0, w1), cells that touch a
+    hole (u0, u1, w0, w1) are cut straight along the hole's nearest side. Returns convex polygons."""
+    g = random.Random(seed)
+    u0, u1, w0, w1 = rect
+    pts = []
+    tries = 0
+    while tries < 4000:
+        tries += 1
+        p = (g.uniform(u0 - 0.05, u1 + 0.05), g.uniform(w0 - 0.05, w1 + 0.05))
+        if any(h[0] - 0.01 < p[0] < h[1] + 0.01 and h[2] - 0.01 < p[1] < h[3] + 0.01 for h in holes):
+            continue
+        r = spacing * (0.75 + 0.6 * (noise.noise(Vector((p[0] * 2.3, p[1] * 2.3, seed))) * 0.5 + 0.5))
+        if all((p[0] - q[0]) ** 2 + ((p[1] - q[1]) * 1.25) ** 2 > r * r for q in pts):
+            pts.append(p)
+    cells = []
+    for i, p in enumerate(pts):
+        poly = [(u0, w0), (u1, w0), (u1, w1), (u0, w1)]
+        for j, q in enumerate(pts):
+            if i == j or abs(q[0] - p[0]) > spacing * 3 or abs(q[1] - p[1]) > spacing * 3:
+                continue
+            mid = ((p[0] + q[0]) / 2, (p[1] + q[1]) / 2)
+            poly = clip_poly(poly, mid, (p[0] - q[0], (p[1] - q[1]) * 1.25 ** 2))
+            if len(poly) < 3:
+                break
+        for h in holes:
+            if len(poly) < 3:
+                break
+            if max(q[0] for q in poly) <= h[0] or min(q[0] for q in poly) >= h[1] or \
+                    max(q[1] for q in poly) <= h[2] or min(q[1] for q in poly) >= h[3]:
+                continue  # cell does not reach the hole
+            sides = [(h[0] - p[0], (h[0], 0), (-1, 0)), (p[0] - h[1], (h[1], 0), (1, 0)),
+                     (p[1] - h[3], (0, h[3]), (0, 1)), (h[2] - p[1], (0, h[2]), (0, -1))]
+            _, a_, n_ = max(sides, key=lambda t: t[0])
+            poly = clip_poly(poly, a_, n_)
+        if len(poly) >= 3:
+            cells.append(poly)
+    return cells
+
+
+def inset(poly, gap):
+    m = len(poly)
+    out = poly
+    for i in range(m):
+        a_, b_ = poly[i], poly[(i + 1) % m]
+        ex, ey = b_[0] - a_[0], b_[1] - a_[1]
+        L = math.hypot(ex, ey) + 1e-9
+        out = clip_poly(out, a_, (-ey / L, ex / L), gap)  # polygons are CCW: inward normal = left of edge
+        if len(out) < 3:
+            return []
+    return out
+
+
+def ccw(poly):
+    area = sum(poly[i][0] * poly[(i + 1) % len(poly)][1] - poly[(i + 1) % len(poly)][0] * poly[i][1] for i in range(len(poly)))
+    return poly if area > 0 else poly[::-1]
+
+
+def lay_stone(b, poly, to3d, outward, depth, col, uvoff, prof=None, nout=12, ph=0.0, rough=1.0):
+    """Pillowy fieldstone from a convex 2D outline. to3d(u, w, h) -> Vector; h = protrusion from the mortar."""
+    poly = ccw(poly)
+    per = [math.hypot(poly[(i + 1) % len(poly)][0] - poly[i][0], poly[(i + 1) % len(poly)][1] - poly[i][1])
+           for i in range(len(poly))]
+    tot = sum(per)
+    outline = []
+    for k in range(nout):  # resample the outline evenly, round the corners a touch
+        d = tot * k / nout
+        i = 0
+        while d > per[i]:
+            d -= per[i]
+            i += 1
+        t = d / per[i]
+        p, q = poly[i], poly[(i + 1) % len(poly)]
+        outline.append((p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t))
+    cu = sum(p[0] for p in outline) / nout
+    cw = sum(p[1] for p in outline) / nout
+    outline = [(cu + (u - cu) * 0.85 + (sum(o[0] for o in outline[max(0, k - 1):k + 2]) / len(outline[max(0, k - 1):k + 2]) - cu) * 0.15,
+                cw + (w - cw) * 0.85 + (sum(o[1] for o in outline[max(0, k - 1):k + 2]) / len(outline[max(0, k - 1):k + 2]) - cw) * 0.15)
+               for k, (u, w) in enumerate(outline)]
+    prof = prof or [(1.0, -0.25), (0.97, 0.5), (0.86, 0.82), (0.5, 0.97)]
+    rows = []
+    for s_, hh in prof:
+        row = []
+        for (u, w) in outline:
+            uu, ww = cu + (u - cu) * s_, cw + (w - cw) * s_
+            n1 = noise.noise(Vector((uu * 9 + ph, ww * 9, ph * 0.3)))
+            n2 = noise.noise(Vector((uu * 23, ww * 23 + ph, 1.7)))
+            h = depth * (hh + (0.22 * n1 + 0.08 * n2) * rough * (0.3 + 0.7 * min(hh + 0.15, 1)))
+            row.append((uu, ww, h))
+        rows.append(row)
+    o = len(b.v)
+    n = nout
+    for row in rows:
+        for (u, w, h) in row:
+            p3 = to3d(u, w, h)
+            b.v.append(p3)
+            b.uv.append((u * 1.6 + uvoff[0], w * 1.6 + uvoff[1]))
+            b.c.append(col(p3))
+    ctr = to3d(cu, cw, depth * (1.0 + 0.1 * noise.noise(Vector((cu * 9 + ph, cw * 9, 0.0)))))
+    ci = len(b.v)
+    b.v.append(ctr)
+    b.uv.append((cu * 1.6 + uvoff[0], cw * 1.6 + uvoff[1]))
+    b.c.append(col(ctr))
+    faces = []
+    for r in range(len(rows) - 1):
+        for k in range(n):
+            a_ = o + r * n + k
+            b2 = o + r * n + (k + 1) % n
+            faces.append((a_, b2, b2 + n, a_ + n))
+    last = o + (len(rows) - 1) * n
+    for k in range(n):
+        faces.append((last + k, last + (k + 1) % n, ci))
+    # orient: the cap must face `outward`
+    f0 = faces[-1]
+    nrm = (b.v[f0[1]] - b.v[f0[0]]).cross(b.v[f0[2]] - b.v[f0[1]])
+    if nrm.dot(outward) < 0:
+        faces = [tuple(reversed(f)) for f in faces]
+    b.f += faces
+
+
+def face_stones(rect, spacing, holes, to3d, outward, depth=(0.04, 0.07), gap=(0.006, 0.012), seed=0, cols=None,
+                prof=None, rough=1.0):
+    for poly in rubble(rect, spacing, holes, seed):
+        ip = inset(ccw(poly), rng.uniform(*gap))
+        if len(ip) < 3:
+            continue
+        area = abs(sum(ip[i][0] * ip[(i + 1) % len(ip)][1] - ip[(i + 1) % len(ip)][0] * ip[i][1] for i in range(len(ip)))) / 2
+        if area < 0.0025:
+            continue
+        base = cols() if cols else stone_col()
+        lay_stone(stones, ip, to3d, outward, rng.uniform(*depth) * (0.8 + 0.6 * min(area / 0.06, 1)),
+                  stone_col_fn(base), (rng.random(), rng.random()), prof=prof, ph=rng.random() * 50, rough=rough)
+
+
+MORTAR_Y = FY + 0.03
+LINTEL = (OX0 - 0.12, OX1 + 0.12, OZ1 + 0.005, OZ1 + 0.175)
+OPENING = (OX0 - 0.03, OX1 + 0.03, HEARTH_Z - 0.1, OZ1 + 0.005)
+# chimney breast front (u = x, w = z), stones stand proud toward the room (-y)
+face_stones((FX0, FX1, HEARTH_Z, CEIL), 0.15, (OPENING, LINTEL), lambda u, w, h: Vector((u, MORTAR_Y - h, w)),
+            Vector((0, -1, 0)), seed=11)
+lay_stone(stones, [(LINTEL[0], LINTEL[2]), (LINTEL[1], LINTEL[2]), (LINTEL[1] - 0.01, LINTEL[3]), (LINTEL[0] + 0.02, LINTEL[3] - 0.01)],
+          lambda u, w, h: Vector((u, MORTAR_Y - h, w)), Vector((0, -1, 0)), 0.085, stone_col_fn((0.40, 0.37, 0.32)),
+          (0.3, 0.2), nout=24, ph=3.0, rough=0.6)
+# side returns (u = y, w = z)
+face_stones((FY + 0.03, BACK_Y, HEARTH_Z, CEIL), 0.13, (), lambda u, w, h: Vector((FX0 + 0.02 - h, u, w)),
+            Vector((-1, 0, 0)), seed=12)
+face_stones((FY + 0.03, BACK_Y, HEARTH_Z, CEIL), 0.13, (), lambda u, w, h: Vector((FX1 - 0.02 + h, u, w)),
+            Vector((1, 0, 0)), seed=13)
+# firebox lining: small, soot-black stones
+dark = lambda: (0.06, 0.055, 0.05)
+face_stones((OX0 - 0.03, OX1 + 0.03, OZ0 - 0.02, OZ1 + 0.1), 0.09, (), lambda u, w, h: Vector((u, FY + 0.25 - h, w)),
+            Vector((0, -1, 0)), depth=(0.02, 0.035), gap=(0.008, 0.012), seed=14, cols=dark)
+face_stones((FY + 0.03, FY + 0.25, OZ0 - 0.02, OZ1 + 0.1), 0.08, (), lambda u, w, h: Vector((OX0 - 0.03 + h, u, w)),
+            Vector((1, 0, 0)), depth=(0.015, 0.03), gap=(0.008, 0.012), seed=15, cols=dark)
+face_stones((FY + 0.03, FY + 0.25, OZ0 - 0.02, OZ1 + 0.1), 0.08, (), lambda u, w, h: Vector((OX1 + 0.03 - h, u, w)),
+            Vector((-1, 0, 0)), depth=(0.015, 0.03), gap=(0.008, 0.012), seed=16, cols=dark)
+# raised hearth: flagstones on top, small stones on the front and ends
+HZ = HEARTH_Z - 0.035
+FLAG = [(1.0, -0.4), (0.98, 0.6), (0.92, 0.93), (0.5, 1.0)]
+face_stones((FX0 - 0.2, FX1 + 0.2, HEARTH_Y, FY + 0.1), 0.24, (), lambda u, w, h: Vector((u, w, HZ + h)),
+            Vector((0, 0, 1)), depth=(0.022, 0.03), gap=(0.005, 0.009), seed=17, prof=FLAG, rough=0.25)
+face_stones((FX0 - 0.2, FX1 + 0.2, 0.0, HZ), 0.075, (), lambda u, w, h: Vector((u, HEARTH_Y + 0.01 - h, w)),
+            Vector((0, -1, 0)), depth=(0.02, 0.035), seed=18)
+for xe, sg_ in ((FX0 - 0.2, -1), (FX1 + 0.2, 1)):
+    face_stones((HEARTH_Y, FY + 0.1, 0.0, HZ), 0.075, (), lambda u, w, h, xe=xe, sg_=sg_: Vector((xe - sg_ * 0.01 + sg_ * h, u, w)),
+                Vector((sg_, 0, 0)), depth=(0.02, 0.035), seed=19 + (sg_ > 0))
 stones.build("Chimney_Stones", M["stone"], cols=True)
 
-# firebox: sooty recess
-fb = Builder()
-fb.box(OX0, OX1, FY + 0.22, FY + 0.25, OZ0, OZ1 + 0.1, 2)
-fb.box(OX0 - 0.03, OX0, FY - 0.05, FY + 0.25, OZ0, OZ1 + 0.1, 2)
-fb.box(OX1, OX1 + 0.03, FY - 0.05, FY + 0.25, OZ0, OZ1 + 0.1, 2)
-fb.box(OX0, OX1, FY - 0.05, FY + 0.25, OZ1 + 0.07, OZ1 + 0.1, 2)
-fb.box(OX0, OX1, FY - 0.05, FY + 0.25, OZ0 - 0.03, OZ0, 2)
-fb.build("Firebox", M["soot"], smooth=False)
-
-# grate + logs + embers
+# grate + andirons
 gr = Builder()
 for i in range(6):
     xg = OX0 + 0.12 + i * (OX1 - OX0 - 0.24) / 5
     gr.cyl((xg, FY + 0.02, OZ0 + 0.06), (xg, FY + 0.28, OZ0 + 0.06), 0.008, 6, caps=False)
 gr.cyl((OX0 + 0.1, FY + 0.06, OZ0 + 0.06), (OX1 - 0.1, FY + 0.06, OZ0 + 0.06), 0.01, 6)
 gr.cyl((OX0 + 0.1, FY + 0.25, OZ0 + 0.06), (OX1 - 0.1, FY + 0.25, OZ0 + 0.06), 0.01, 6)
+for xa in (OX0 + 0.14, OX1 - 0.14):  # andirons: leg + upright with a ball finial
+    gr.cyl((xa, FY + 0.25, OZ0), (xa, FY - 0.06, OZ0 + 0.02), 0.012, 6)
+    gr.cyl((xa, FY - 0.06, OZ0), (xa, FY - 0.06, OZ0 + 0.22), 0.014, 8)
+    gr.blob((xa, FY - 0.06, OZ0 + 0.245), (0.05, 0.05, 0.05), e=1.0, nu=10, nv=6)
 gr.build("Grate", M["iron"])
+
+# --------------------------------------------------------------------------- firewood (fire logs + woodpile)
+# atlas rows (v from top): pine bark 0..0.25, birch 0.25..0.5, split face 0.5..0.75, end grain disks 0.75..1
+BARK_ROWS = {"pine": (0.75, 0.25), "birch": (0.5, 0.25)}
+SPLIT_ROW = (0.25, 0.25)
+
+
+def end_disk(i):
+    return ((i % 8) * 0.125 + 0.0625, 0.125, 0.058)  # centre u, v (from the bottom), radius in u (v radius = 2x)
+
+
+def split_piece(b, base, axis_len, R, kind, bark, disk, col=(1, 1, 1), rot=0.0):
+    """Split firewood lying along +Y from `base`: kind 'round' | 'half' | 'quarter'. Bark on the arc, split faces
+    flat, end grain on both ends (mapped into an end-grain disk of the atlas)."""
+    a0, a1 = {"round": (0, 2 * math.pi), "half": (0, math.pi), "quarter": (0, math.pi / 2)}[kind]
+    a0 += rot
+    a1 += rot
+    n_arc = {"round": 12, "half": 8, "quarter": 5}[kind]
+    prof = []  # (x, z, part) points around the section, starting at the pith
+    for k in range(n_arc + 1):
+        a = a0 + (a1 - a0) * k / n_arc
+        rr = R * (1 + 0.05 * math.sin(a * 5 + R * 40))
+        prof.append((math.cos(a) * rr, math.sin(a) * rr))
+    closed = kind == "round"
+    if closed:
+        prof = prof[:-1]
+    n_len = 4
+    bu, bv = BARK_ROWS[bark]
+    ph = rng.random() * 10
+    dc_u, dc_v, dr = end_disk(disk)
+
+    def P(s, x, z):
+        wob = 1 + 0.04 * noise.noise(Vector((s * 3, ph, x * 5)))
+        return Vector((base.x + x * wob, base.y + s * axis_len, base.z + z * wob))
+
+    # bark arc
+    vtop = 1.0 if bark == "pine" else 0.75
+    rows, uvs, cols = [], [], []
+    arc = prof + ([prof[0]] if closed else [])
+    for i in range(n_len + 1):
+        s = i / n_len
+        rows.append([P(s, x, z) for x, z in arc])
+        uvs.append([(ph + s * axis_len / 0.9, vtop - 0.25 * (0.02 + 0.96 * j / (len(arc) - 1))) for j in range(len(arc))])
+        cols.append([col] * len(arc))
+    b.quad_strip(rows, uvs, cols, flip=True)
+    if not closed:  # split faces: pith -> first arc point, last arc point -> pith
+        for (x0, z0), (x1, z1) in (((0.0, 0.0), prof[0]), (prof[-1], (0.0, 0.0))):
+            rows, uvs, cols = [], [], []
+            for i in range(n_len + 1):
+                s = i / n_len
+                rows.append([P(s, x0, z0), P(s, x1, z1)])
+                uvs.append([(ph * 0.3 + s * axis_len / 0.9, 0.48), (ph * 0.3 + s * axis_len / 0.9, 0.27)])
+                cols.append([col, col])
+            b.quad_strip(rows, uvs, cols, flip=True)
+    # end caps (fan from the pith)
+    ring = prof if closed else [(0.0, 0.0)] + prof
+    for s, flip in ((0.0, True), (1.0, False)):
+        o = len(b.v)
+        cx_, cz_ = (0.0, 0.0)
+        b.v.append(P(s, cx_, cz_))
+        b.uv.append((dc_u, dc_v))
+        b.c.append(col)
+        for x, z in ring:
+            b.v.append(P(s, x, z))
+            b.uv.append((dc_u + x / R * dr, dc_v + z / R * dr * 2))
+            b.c.append(col)
+        n = len(ring)
+        for k in range(n if closed else n - 1):
+            f = (o, o + 1 + k, o + 1 + (k + 1) % n)
+            b.f.append(f if flip else (f[0], f[2], f[1]))
+
+
 fw = Builder()
 cxm = (OX0 + OX1) / 2
-for a, b, r in (((cxm - 0.3, FY + 0.12, OZ0 + 0.12), (cxm + 0.28, FY + 0.2, OZ0 + 0.13), 0.055),
-                ((cxm - 0.26, FY + 0.24, OZ0 + 0.13), (cxm + 0.3, FY + 0.16, OZ0 + 0.12), 0.05),
-                ((cxm - 0.12, FY + 0.10, OZ0 + 0.2), (cxm + 0.1, FY + 0.26, OZ0 + 0.27), 0.045)):
-    fw.cyl(a, b, r, 10, uvlen=0.6, rfn=lambda s, ang: 1 + 0.08 * math.sin(ang * 5 + s * 9))
-fw.build("FireLogs", M["bark"])
+for (a, bpt, r, kind) in (((cxm - 0.30, FY + 0.12, OZ0 + 0.12), (cxm + 0.28, FY + 0.20, OZ0 + 0.13), 0.055, "round"),
+                          ((cxm - 0.26, FY + 0.24, OZ0 + 0.13), (cxm + 0.30, FY + 0.16, OZ0 + 0.12), 0.05, "round"),
+                          ((cxm - 0.12, FY + 0.10, OZ0 + 0.20), (cxm + 0.10, FY + 0.26, OZ0 + 0.27), 0.045, "half")):
+    tmp = Builder()
+    L = (Vector(bpt) - Vector(a)).length
+    split_piece(tmp, Vector((0, 0, 0)), L, r, kind, "pine", rng.randrange(8), rot=rng.random() * 6)
+    d = (Vector(bpt) - Vector(a)).normalized()
+    m = Matrix.Translation(a) @ d.to_track_quat('Y', 'Z').to_matrix().to_4x4()
+    for i, p in enumerate(tmp.v):  # charring: black underneath, glowing-grey ash on top
+        up = p.z / r
+        k = 0.10 + 0.22 * max(up, 0)
+        tmp.c[i] = (k * 1.05, k, k * 0.95)
+    fw.extend(tmp, m)
 em = Builder()
 em.blob((cxm, FY + 0.18, OZ0 + 0.075), (OX1 - OX0 - 0.2, 0.26, 0.05), e=0.6, nu=16, nv=4, jitter=0.15)
 em.build("Embers", M["embers"])
 anchor("Anchor_Fire", Vector((cxm, FY + 0.18, OZ0 + 0.1)))
 
-# mantel beam
-mb = Builder()
-mb.box(FX0 - 0.12, FX1 + 0.12, FY - 0.20, FY + 0.02, 1.18, 1.33, 1 / 1.2)
-mb.build("Mantel", M["mantel"], smooth=False)
+# woodpile on the floor right of the hearth: split pieces stacked with their end grain to the room
+WP_X0, WP_X1 = FX1 + 0.27, ROOM_X - 0.3
+wy0 = FY - 0.42
+zrow = 0.0
+for row in range(6):
+    x = WP_X0 + (0.03 if row % 2 else 0.0)
+    maxh = 0
+    while x < WP_X1 - 0.08:
+        kind = rng.choice(["quarter", "half", "half", "round", "quarter"])
+        R = rng.uniform(0.07, 0.10) if kind != "round" else rng.uniform(0.045, 0.06)
+        bark = "birch" if rng.random() < 0.25 else "pine"
+        Lw = rng.uniform(0.40, 0.48)
+        w_piece = R * (2 if kind != "quarter" else 1.2)
+        rot = {"round": 0, "half": rng.choice([0, math.pi]), "quarter": rng.choice([0, 1, 2, 3]) * math.pi / 2}[kind]
+        if kind == "half":
+            rot = math.pi if rng.random() < 0.6 else 0  # mostly flat side down
+        base = Vector((x + w_piece / 2, wy0 + rng.uniform(-0.03, 0.03), zrow + R * (0.55 if kind != "round" else 1.0)))
+        if base.z + R > 0.75:
+            break
+        tone = rng.uniform(0.85, 1.1)
+        split_piece(fw, base, Lw, R, kind, bark, rng.randrange(8), col=(tone, tone, tone), rot=rot)
+        x += w_piece + rng.uniform(0.0, 0.015)
+        maxh = max(maxh, R * (1.1 if kind != "round" else 2.0))
+    zrow += maxh * 0.92
+fw.build("Firewood", M["firewood"], cols=True)
+
+# mantel beam: hand-hewn, bevelled, slightly irregular
 MANTEL_TOP = 1.33
+mb = Builder()
+mb.box(FX0 - 0.12, FX1 + 0.12, FY - 0.20, FY + 0.02, 1.18, MANTEL_TOP, (1 / 2.2, 1 / 1.1), uvoff=(0.13, 0.4))
+mant = mb.build("Mantel", M["hewn"], smooth=True)
+bevel_object(mant, 0.02, 2, subdiv=3, displace=0.004, dfreq=5)
 anchor("Anchor_Garland_L", Vector((FX0 - 0.10, FY - 0.17, MANTEL_TOP)))
 anchor("Anchor_Garland_R", Vector((FX1 + 0.10, FY - 0.17, MANTEL_TOP)))
 anchor("Anchor_Wreath", Vector(((FX0 + FX1) / 2, FY - 0.08, 2.05)))
+cb = Builder()
 for i, dx in enumerate((-0.62, -0.50, 0.55)):
     h = (0.24, 0.16, 0.20)[i]
-    c = Builder()
-    c.cyl(((FX0 + FX1) / 2 + dx, FY - 0.10, MANTEL_TOP), ((FX0 + FX1) / 2 + dx, FY - 0.10, MANTEL_TOP + h), 0.035, 16,
-          uvlen=0.3)
-    c.build(f"Candle_{i}", M["candle"])
-    anchor(f"Anchor_Candle_{i}", Vector(((FX0 + FX1) / 2 + dx, FY - 0.10, MANTEL_TOP + h + 0.018)))
+    cx0 = (FX0 + FX1) / 2 + dx
+    ph = rng.random() * 9
+    cb.cyl((cx0, FY - 0.10, MANTEL_TOP), (cx0, FY - 0.10, MANTEL_TOP + h), 0.035, 18, uvlen=0.3, seg_len=0.03,
+           rfn=lambda s, a, ph=ph: 1 + (0.05 * max(0, math.sin(a * 3 + ph)) * smoothstep(0.55, 1.0, s)))
+    anchor(f"Anchor_Candle_{i}", Vector((cx0, FY - 0.10, MANTEL_TOP + h + 0.018)))
+cb.build("Candles", M["candle"])
 
-# woodpile beside the hearth
-wp = Builder()
-for row in range(4):
-    for k in range(5 - row):
-        xw = FX1 + 0.42 + (k + row * 0.5) * 0.15 - 0.3
-        zw = 0.075 + row * 0.13
-        if xw > ROOM_X - 0.25:
-            continue
-        r = rng.uniform(0.055, 0.075)
-        wp.cyl((xw, FY - 0.35, zw), (xw + rng.uniform(-0.02, 0.02), FY + 0.15, zw + rng.uniform(-0.01, 0.01)), r, 9,
-               uvlen=0.5, rfn=lambda s, ang: 1 + 0.06 * math.sin(ang * 4 + s * 7))
-wp.build("Woodpile", M["bark"])
+# hearth tool set (iron): stand, poker, shovel, brush
+tl = Builder()
+TX, TY = FX1 + 0.08, HEARTH_Y + 0.14
+tz = HEARTH_Z
+tl.blob((TX, TY, tz + 0.012), (0.17, 0.17, 0.024), e=0.4, nu=14, nv=4)
+tl.cyl((TX, TY, tz), (TX, TY, tz + 0.72), 0.011, 8, caps=False)
+tl.blob((TX, TY, tz + 0.74), (0.05, 0.05, 0.05), e=1.0, nu=10, nv=6)
+tl.cyl((TX - 0.07, TY, tz + 0.66), (TX + 0.07, TY, tz + 0.66), 0.006, 6)
+for k, (dx_, kind) in enumerate(((-0.06, "poker"), (0.0, "shovel"), (0.06, "brush"))):
+    x_ = TX + dx_
+    tl.cyl((x_, TY + 0.012, tz + 0.66), (x_ + 0.01, TY + 0.03, tz + 0.06), 0.006, 6)
+    tl.blob((x_, TY + 0.01, tz + 0.69), (0.03, 0.012, 0.045), e=0.8, nu=8, nv=4)
+    if kind == "poker":
+        tl.cyl((x_ + 0.01, TY + 0.03, tz + 0.06), (x_ + 0.03, TY + 0.03, tz + 0.03), 0.006, 6)
+    elif kind == "shovel":
+        tl.box(x_ - 0.04, x_ + 0.05, TY + 0.025, TY + 0.033, tz + 0.005, tz + 0.1)
+    else:
+        tl.cyl((x_ + 0.01, TY + 0.03, tz + 0.08), (x_ + 0.01, TY + 0.03, tz + 0.005), 0.025, 10)
+tl.build("HearthTools", M["iron"])
 
 # --------------------------------------------------------------------------- window
 print("window", flush=True)
@@ -655,26 +1029,29 @@ X0, X1, Z0, Z1 = WIN["x0"], WIN["x1"], WIN["z0"], WIN["z1"]
 WY = BACK_Y + LOG_R  # glass plane in the middle of the log wall
 fr = Builder()
 cw, dpt = 0.11, 0.36
-fr.box(X0 - cw, X0, BACK_Y - 0.06, BACK_Y + dpt, Z0 - 0.04, Z1 + cw, 1 / 1.2)
-fr.box(X1, X1 + cw, BACK_Y - 0.06, BACK_Y + dpt, Z0 - 0.04, Z1 + cw, 1 / 1.2)
-fr.box(X0 - cw, X1 + cw, BACK_Y - 0.06, BACK_Y + dpt, Z1, Z1 + cw, 1 / 1.2)
-fr.box(X0 - cw - 0.05, X1 + cw + 0.05, BACK_Y - 0.16, BACK_Y + dpt, Z0 - 0.07, Z0, 1 / 1.2)  # sill
+HU = (1 / 2.2, 1 / 1.1)  # hewn atlas is 2:1
+fr.box(X0 - cw, X0, BACK_Y - 0.06, BACK_Y + dpt, Z0 - 0.04, Z1 + cw, HU, uvoff=(0.1, 0.3), vert=True)
+fr.box(X1, X1 + cw, BACK_Y - 0.06, BACK_Y + dpt, Z0 - 0.04, Z1 + cw, HU, uvoff=(0.6, 0.1), vert=True)
+fr.box(X0 - cw, X1 + cw, BACK_Y - 0.06, BACK_Y + dpt, Z1, Z1 + cw, HU, uvoff=(0.3, 0.7))
+fr.box(X0 - cw - 0.05, X1 + cw + 0.05, BACK_Y - 0.16, BACK_Y + dpt, Z0 - 0.07, Z0, HU, uvoff=(0.8, 0.2))
+frame_ob = fr.build("WindowFrame", M["hewn"], smooth=True)
+bevel_object(frame_ob, 0.012, 2)
+sash = Builder()
 mw = 0.035
 for i in (1, 2):
     xm = X0 + (X1 - X0) * i / 3
-    fr.box(xm - mw / 2, xm + mw / 2, WY - 0.03, WY + 0.03, Z0, Z1, 1)
-for i in (1,):
-    zm = Z0 + (Z1 - Z0) * 0.5
-    fr.box(X0, X1, WY - 0.03, WY + 0.03, zm - mw / 2, zm + mw / 2, 1)
+    sash.box(xm - mw / 2, xm + mw / 2, WY - 0.03, WY + 0.03, Z0, Z1, HU, uvoff=(0.2 * i, 0.5), vert=True)
+zm = Z0 + (Z1 - Z0) * 0.5
+sash.box(X0, X1, WY - 0.03, WY + 0.03, zm - mw / 2, zm + mw / 2, HU, uvoff=(0.4, 0.1))
 for x_ in (X0, X1):
-    fr.box(x_ - 0.03, x_ + 0.03, WY - 0.035, WY + 0.035, Z0, Z1, 1)
-fr.box(X0, X1, WY - 0.035, WY + 0.035, Z0, Z0 + 0.05, 1)
-fr.box(X0, X1, WY - 0.035, WY + 0.035, Z1 - 0.05, Z1, 1)
-fr.build("WindowFrame", M["frame"], smooth=False)
+    sash.box(x_ - 0.03, x_ + 0.03, WY - 0.035, WY + 0.035, Z0, Z1, HU, uvoff=(0.7, 0.3), vert=True)
+sash.box(X0, X1, WY - 0.035, WY + 0.035, Z0, Z0 + 0.05, HU, uvoff=(0.5, 0.9))
+sash.box(X0, X1, WY - 0.035, WY + 0.035, Z1 - 0.05, Z1, HU, uvoff=(0.1, 0.6))
+sash_ob = sash.build("WindowSash", M["hewn"], smooth=True)
+bevel_object(sash_ob, 0.005, 1)
 gl = mesh("WindowGlass", [(X0, WY, Z0), (X1, WY, Z0), (X1, WY, Z1), (X0, WY, Z1)], [(0, 1, 2, 3)],
           [(0, 0), (1, 0), (1, 1), (0, 1)], smooth=False, material=M["glass"])
 add("WindowGlass", gl)
-# frost: one quad per pane so each pane frosts at its own corners
 fv, ff, fu = [], [], []
 for i in range(3):
     for j in range(2):
@@ -682,48 +1059,123 @@ for i in range(3):
         za, zb = Z0 + (Z1 - Z0) * j / 2 + 0.03, Z0 + (Z1 - Z0) * (j + 1) / 2 - 0.02
         o = len(fv)
         fv += [(xa, WY - 0.04, za), (xb, WY - 0.04, za), (xb, WY - 0.04, zb), (xa, WY - 0.04, zb)]
-        fu += [(0, 0), (1, 0), (1, 1), (0, 1)]
+        fu += [(0, 0), (1, 0), (1, 1), (0, 1)] if (i + j) % 2 == 0 else [(1, 0), (0, 0), (0, 1), (1, 1)]
         ff.append((o, o + 1, o + 2, o + 3))
 add("WindowFrost", mesh("WindowFrost", fv, ff, fu, smooth=False, material=M["frost"]))
+# snow banked on the outside sill
+sn = Builder()
+for k in range(7):
+    xk = X0 + 0.08 + (X1 - X0 - 0.16) * k / 6
+    sn.blob((xk + rng.uniform(-0.03, 0.03), WY + 0.13, Z0 + 0.012), (0.34, 0.21, rng.uniform(0.07, 0.11)), e=0.7, nu=12,
+            nv=6, jitter=0.08, back_flat=(2, -1))
+sn.build("Outside_SillSnow", M["snow"])
+# lantern on the inside sill, a candle burning in it
+ln = Builder()
+LX, LYy, LZ = X0 + 0.17, BACK_Y - 0.045, Z0
+s_ = 0.065
+for sx_ in (-1, 1):
+    for sy_ in (-1, 1):
+        ln.cyl((LX + sx_ * s_, LYy + sy_ * s_, LZ + 0.02), (LX + sx_ * s_, LYy + sy_ * s_, LZ + 0.2), 0.006, 6, caps=False)
+ln.box(LX - s_ - 0.012, LX + s_ + 0.012, LYy - s_ - 0.012, LYy + s_ + 0.012, LZ, LZ + 0.022)
+ln.box(LX - s_ - 0.01, LX + s_ + 0.01, LYy - s_ - 0.01, LYy + s_ + 0.01, LZ + 0.2, LZ + 0.215)
+ln.blob((LX, LYy, LZ + 0.245), (0.11, 0.11, 0.07), e=0.9, nu=12, nv=5, back_flat=(2, -1))
+ln.cyl((LX, LYy, LZ + 0.27), (LX, LYy, LZ + 0.3), 0.004, 6)
+ln.blob((LX, LYy, LZ + 0.315), (0.04, 0.012, 0.035), e=1.0, nu=10, nv=6)
+ln.build("Lantern", M["iron"])
+lc_ = Builder()
+lc_.cyl((LX, LYy, LZ + 0.022), (LX, LYy, LZ + 0.09), 0.022, 14, uvlen=0.3)
+lc_.build("LanternCandle", M["candle"])
+lf = Builder()
+lf.blob((LX, LYy, LZ + 0.112), (0.014, 0.014, 0.04), e=1.0, nu=8, nv=6)
+lf.build("LanternFlame", M["flame"])
+lgl = Builder()  # panes
+for (x0_, x1_, y0_, y1_) in ((LX - s_, LX + s_, LYy - s_, LYy - s_), (LX - s_, LX + s_, LYy + s_, LYy + s_),
+                             (LX - s_, LX - s_, LYy - s_, LYy + s_), (LX + s_, LX + s_, LYy - s_, LYy + s_)):
+    o = len(lgl.v)
+    for (px, py, pz) in ((x0_, y0_, LZ + 0.022), (x1_, y1_, LZ + 0.022), (x1_, y1_, LZ + 0.2), (x0_, y0_, LZ + 0.2)):
+        lgl.v.append(Vector((px, py, pz)))
+        lgl.uv.append((0, 0))
+        lgl.c.append((1, 1, 1))
+    lgl.f.append((o, o + 1, o + 2, o + 3))
+lgl.build("LanternGlass", M["glass"], smooth=False)
 
-# outside: snow field, a few near pines for parallax, painted night backdrop
-gv, gf, gu = [], [], []
-NX, NY = 30, 18
-for j in range(NY + 1):
-    for i in range(NX + 1):
-        x = -9 + 18 * i / NX
-        y = BACK_Y + 0.4 + 7 * j / NY
-        z = 0.35 + 0.08 * noise.noise(Vector((x * 0.6, y * 0.6, 3))) + 0.12 * (j / NY)
-        gv.append((x, y, z))
-        gu.append((x / 4, y / 4))
-for j in range(NY):
-    for i in range(NX):
-        a = j * (NX + 1) + i
-        gf.append((a, a + 1, a + NX + 2, a + NX + 1))
-add("Outside_Snow", mesh("Outside_Snow", gv, gf, gu, material=M["snow"]))
-pn = Builder()
-for (px, py, ph) in ((-3.4, 5.2, 3.2), (-1.0, 6.4, 4.0), (0.6, 4.8, 2.6), (-5.2, 6.8, 4.4), (2.4, 7.0, 3.8)):
-    for k in range(5):
-        r = 0.9 * ph / 3.5 * (1 - k / 5.5)
-        z0 = 0.4 + k * ph / 6.2
-        cone_v, cone_f = [], []
-        sides = 10
-        o = len(pn.v)
-        for s in range(sides):
-            a = 2 * math.pi * s / sides
-            rr = r * (1 + 0.15 * math.sin(a * 3 + k))
-            pn.v.append(Vector((px + rr * math.cos(a), py + rr * math.sin(a), z0)))
-            pn.uv.append((0, 0))
-            pn.c.append((1, 1, 1))
-        pn.v.append(Vector((px, py, z0 + ph / 3.0)))
-        pn.uv.append((0, 0))
-        pn.c.append((1, 1, 1))
-        for s in range(sides):
-            pn.f.append((o + s, o + (s + 1) % sides, o + sides))
-pn.build("Outside_Pines", M["pine"], smooth=False, recalc=True)
-bd = mesh("Outside_Backdrop", [(-11, 9.5, -0.5), (11, 9.5, -0.5), (11, 9.5, 10.5), (-11, 9.5, 10.5)], [(0, 1, 2, 3)],
-          [(0, 0), (1, 0), (1, 1), (0, 1)], smooth=False, material=M["backdrop"])
-add("Outside_Backdrop", bd)
+# --------------------------------------------------------------------------- outside: pre-rendered winter night
+print("outside", flush=True)
+L_ = LAYOUT
+Cc = Vector(L_["C"])
+R_ = L_["R"]
+
+
+def az_dir(az, el=0.0):
+    a, e = math.radians(az), math.radians(el)
+    return Vector((-math.sin(a) * math.cos(e), math.cos(a) * math.cos(e), math.sin(e)))
+
+
+# sky/landscape strip on a cylinder around the window (equirect strip: lon = -az, lat)
+NU, NV = 48, 20
+sv, su, sf = [], [], []
+lon0, lon1 = L_["lon"]
+lat0, lat1 = L_["lat"]
+for j in range(NV + 1):
+    lat = lat0 + (lat1 - lat0) * j / NV
+    for i in range(NU + 1):
+        lon = lon0 + (lon1 - lon0) * i / NU
+        d = az_dir(-lon)
+        p = Cc + d * R_
+        p.z = Cc.z + R_ * math.tan(math.radians(lat))
+        sv.append(p)
+        su.append((i / NU, j / NV))
+for j in range(NV):
+    for i in range(NU):
+        a = j * (NU + 1) + i
+        sf.append((a, a + NU + 1, a + NU + 2, a + 1))
+add("Outside_Sky", mesh("Outside_Sky", sv, sf, su, smooth=False, material=M["sky"]))
+# near snowfield (baked)
+gz = np.load(os.path.join(TEX, "outdoor_ground.npz"))
+NR_, NA_ = 90, 140  # polar grid of the render script; keep every 2nd ring/spoke (the bake carries the detail)
+ri = list(range(0, NR_, 2)) + ([NR_ - 1] if (NR_ - 1) % 2 else [])
+ai = list(range(0, NA_, 2)) + ([NA_ - 1] if (NA_ - 1) % 2 else [])
+idx = np.array([[i * NA_ + k for k in ai] for i in ri])
+gvv, guv = gz["v"][idx.ravel()], gz["uv"][idx.ravel()]
+na = len(ai)
+gff = [(i * na + k, (i + 1) * na + k, (i + 1) * na + k + 1, i * na + k + 1) for i in range(len(ri) - 1) for k in range(na - 1)]
+add("Outside_Ground", mesh("Outside_Ground", gvv, gff, guv, material=M["ground"]))
+# impostor cards: snowy firs, split-rail fence, lamp post
+cv, cu, cf = [], [], []
+for cd in L_["cards"]:
+    base, right = Vector(cd["base"]), Vector(cd["right"])
+    u0, v0, du, dv = cd["rect"]
+    o = len(cv)
+    for sx_, sz_ in ((-1, 0), (1, 0), (1, 1), (-1, 1)):
+        p = base + right * (cd["cx"] + sx_ * cd["w"] / 2)
+        p.z = cd["z0"] + sz_ * cd["h"]
+        cv.append(p)
+        cu.append((u0 + du * (sx_ + 1) / 2, 1 - (v0 + dv) + dv * sz_))
+    cf.append((o, o + 1, o + 2, o + 3))
+add("Outside_Trees", mesh("Outside_Trees", cv, cf, cu, smooth=False, material=M["cards"]))
+# the bright bits that should bloom: moon disc, lamp-post lantern
+glow = Builder()
+md = az_dir(L_["moon"]["az"], L_["moon"]["el"])
+mp = Cc + md * (R_ - 0.6) / max(math.cos(math.radians(L_["moon"]["el"])), 0.2)
+mr = (mp - Cc).length * math.tan(math.radians(L_["moon"]["r"])) * 0.98
+right = md.cross(UP).normalized()
+upv = right.cross(md).normalized()
+o = len(glow.v)
+glow.v.append(mp)
+glow.uv.append((0.5, 0.5))
+glow.c.append((1, 1, 1))
+for k in range(24):
+    a = 2 * math.pi * k / 24
+    glow.v.append(mp + (right * math.cos(a) + upv * math.sin(a)) * mr)
+    glow.uv.append((0.5, 0.5))
+    glow.c.append((1, 1, 1))
+for k in range(24):
+    glow.f.append((o, o + 1 + k, o + 1 + (k + 1) % 24))
+glow.build("Outside_Moon", M["glow"], smooth=False)
+lg = Builder()
+lp = Vector(L_["lamp"])
+lg.blob(lp, (0.15, 0.15, 0.27), e=0.35, nu=10, nv=6)
+lg.build("Outside_Lamp", M["lampglow"])
 anchor("Anchor_Moon", Vector((-11 + 22 * 0.28, 9.4, -0.5 + 11 * (1 - 0.22))))
 anchor("Anchor_Window", Vector(((X0 + X1) / 2, WY, (Z0 + Z1) / 2)))
 
@@ -731,58 +1183,113 @@ anchor("Anchor_Window", Vector(((X0 + X1) / 2, WY, (Z0 + Z1) / 2)))
 print("decor", flush=True)
 rg = Builder()
 rcx, rcy, rw, rh = (FX0 + FX1) / 2, HEARTH_Y - 0.85, 2.1, 1.35
-rg.box(rcx - rw / 2, rcx + rw / 2, rcy - rh / 2, rcy + rh / 2, 0.0, 0.014, 1)
-# re-map uvs to the full rug texture on the top face
-for i, p in enumerate(rg.v):
-    rg.uv[i] = ((p.x - (rcx - rw / 2)) / rw, (p.y - (rcy - rh / 2)) / rh)
-rg.build("Rug", M["rug"], smooth=False)
+NXr, NYr = 40, 26
+TH = 0.013
+rows, uvs = [], []
+for j in range(NYr + 1):
+    row, uv = [], []
+    for i in range(NXr + 1):
+        u, v = i / NXr, j / NYr
+        x, y = rcx - rw / 2 + rw * u, rcy - rh / 2 + rh * v
+        edge = min(u, 1 - u, v, 1 - v)
+        zz = TH * (0.55 + 0.45 * smoothstep(0, 0.012, edge)) + 0.004 * noise.noise(Vector((x * 1.4, y * 1.4, 2.0))) * smoothstep(0, 0.05, edge)
+        row.append((x, y, zz))
+        uv.append((u, v))
+    rows.append(row)
+    uvs.append(uv)
+rg.quad_strip(rows, uvs)
+# side band (thickness) all around
+perim = [(i / NXr, 0) for i in range(NXr + 1)] + [(1, j / NYr) for j in range(1, NYr + 1)] + \
+        [(1 - i / NXr, 1) for i in range(1, NXr + 1)] + [(0, 1 - j / NYr) for j in range(1, NYr + 1)]
+rows = [[(rcx - rw / 2 + rw * u, rcy - rh / 2 + rh * v, 0.0005) for u, v in perim],
+        [(rcx - rw / 2 + rw * u, rcy - rh / 2 + rh * v, TH * 0.55) for u, v in perim]]
+rg.quad_strip(rows, [[(u, v) for u, v in perim]] * 2)
+# fringe tassels on the short ends (cream yarn: sample the rug's cream field)
+for side in (-1, 1):
+    for k in range(70):
+        y = rcy - rh / 2 + rh * (k + 0.5) / 70
+        x = rcx + side * rw / 2
+        L = rng.uniform(0.05, 0.075)
+        ang = rng.uniform(-0.25, 0.25)
+        dx, dy = side * math.cos(ang), math.sin(ang)
+        o = len(rg.v)
+        for s in range(4):
+            t = s / 3
+            px_, py_ = x + dx * L * t + 0.006 * math.sin(t * 5 + k) * side, y + dy * L * t
+            for e_ in (-1, 1):
+                rg.v.append(Vector((px_ - dy * 0.0028 * e_, py_ + dx * 0.0028 * e_, 0.003 + 0.004 * (1 - t))))
+                rg.uv.append((0.5 + 0.02 * k / 70, 0.5 + 0.06))
+                rg.c.append((1, 1, 1))
+        for s in range(3):
+            a = o + s * 2
+            rg.f.append((a, a + 1, a + 3, a + 2))
+rg.build("Rug", M["rug"], smooth=True, recalc=False)
 
 
-def gift(cx, cy, w, d, h, tile, ribbon, rot):
+def gift(cx, cy, w, d, h, tile, ribbon, rot, k):
     b = Builder()
     b.box(-w / 2, w / 2, -d / 2, d / 2, 0, h, 1)
-    u0, v0 = (tile % 2) * 0.5, (1 - tile // 2) * 0.5 - 0.5 + 0.5
-    for i, p in enumerate(b.v):  # planar map each face into its atlas tile, ~0.25 m per tile
-        a, c = b.uv[i]
-        b.uv[i] = (u0 + (a / 0.5 % 1) * 0.5, (tile // 2) * -0.5 + 0.5 + (c / 0.5 % 1) * 0.5)
+    for fi in range(6):  # planar map each face into its atlas tile, ~0.5 m per tile
+        ids = range(fi * 4, fi * 4 + 4)
+        amin = min(b.uv[i][0] for i in ids)
+        cmin = min(b.uv[i][1] for i in ids)
+        for i in ids:
+            a, c = b.uv[i]
+            b.uv[i] = ((tile % 2) * 0.5 + (0.04 + (a - amin) / 0.5) * 0.5, (1 - tile // 2) * 0.5 + (0.04 + (c - cmin) / 0.5) * 0.5)
     m = Matrix.Translation((cx, cy, 0)) @ Matrix.Rotation(rot, 4, 'Z')
-    ob = b.build(f"Gift_{len(gifts)}", M["paper"], smooth=False)
+    ob = b.build(f"Gift_{k}", M["paper"], smooth=True)
+    bevel_object(ob, 0.007, 2, weld=True)
+    # soft paper: tiny dents
+    for v in ob.data.vertices:
+        v.co += Vector((noise.noise(v.co * 9 + Vector((k, 0, 0))) * 0.002,) * 3)
     ob.matrix_basis = m
     rb = Builder()
-    t, e = 0.022, 0.004
+    t, e = 0.024, 0.004
     rb.box(-t / 2, t / 2, -d / 2 - e, d / 2 + e, -0.001, h + e)
     rb.box(-w / 2 - e, w / 2 + e, -t / 2, t / 2, -0.001, h + e)
-    for s in (-1, 1):  # little loop bow on top
-        rb.blob((s * 0.035, 0, h + 0.022), (0.07, 0.02, 0.04), e=0.6, nu=10, nv=6)
-    rb.blob((0, 0, h + 0.012), (0.025, 0.025, 0.02), e=0.6, nu=8, nv=4)
-    ro = rb.build(f"GiftRibbon_{len(gifts)}", M[ribbon])
+    for s in (-1, 1):  # bow loops: twisted ribbon rings
+        rows = []
+        for q in range(13):
+            a = 2 * math.pi * q / 12
+            lx, lz = math.cos(a) * 0.045, math.sin(a) * 0.028 + 0.028
+            c_ = Vector((s * (0.045 + lx), 0, h + e + lz * 1.1))
+            tw = Vector((0, 1, 0)) * 0.012
+            rows.append([c_ - tw, c_ + tw])
+        rb.quad_strip(rows, [[(0, 0), (1, 0)]] * 13)
+    for s in (-1, 1):  # tails
+        rows = []
+        for q in range(5):
+            tq = q / 4
+            c_ = Vector((s * 0.02 + s * 0.05 * tq, -0.02 - 0.07 * tq, h + e + 0.004))
+            rows.append([c_ - Vector((0.011, 0, 0)), c_ + Vector((0.011, 0, 0))])
+        rb.quad_strip(rows, [[(0, 0), (1, 0)]] * 5)
+    rb.blob((0, 0, h + 0.016), (0.03, 0.028, 0.026), e=0.6, nu=10, nv=5)
+    ro = rb.build(f"GiftRibbon_{k}", M[ribbon])
     ro.matrix_basis = m
-    gifts.append(ob)
 
 
-gifts = []
 T = TREE_POS
-for (dx, dy, w, d, h, tile, rib, rot) in ((0.55, -0.75, 0.34, 0.28, 0.22, 1, "ribbon_gold", 0.3),
-                                          (0.95, -0.35, 0.26, 0.26, 0.26, 0, "ribbon_cream", -0.2),
-                                          (-0.35, -0.85, 0.42, 0.22, 0.15, 2, "ribbon_red", 0.15),
-                                          (-0.85, -0.45, 0.24, 0.24, 0.34, 3, "ribbon_gold", 0.5),
-                                          (0.20, -0.95, 0.22, 0.20, 0.12, 0, "ribbon_gold", -0.4),
-                                          (1.05, -0.80, 0.2, 0.2, 0.18, 3, "ribbon_red", 0.9),
-                                          (-1.10, 0.05, 0.3, 0.3, 0.2, 1, "ribbon_cream", 0.2)):
-    gift(T.x + dx, T.y + dy, w, d, h, tile, rib, rot)
+for k, (dx, dy, w, d, h, tile, rib, rot) in enumerate(((0.55, -0.75, 0.34, 0.28, 0.22, 1, "ribbon_gold", 0.3),
+                                                      (0.95, -0.35, 0.26, 0.26, 0.26, 0, "ribbon_cream", -0.2),
+                                                      (-0.35, -0.85, 0.42, 0.22, 0.15, 2, "ribbon_red", 0.15),
+                                                      (-0.85, -0.45, 0.24, 0.24, 0.34, 3, "ribbon_gold", 0.5),
+                                                      (0.20, -0.95, 0.22, 0.20, 0.12, 0, "ribbon_gold", -0.4),
+                                                      (1.05, -0.80, 0.2, 0.2, 0.18, 3, "ribbon_red", 0.9),
+                                                      (-1.10, 0.05, 0.3, 0.3, 0.2, 1, "ribbon_cream", 0.2))):
+    gift(T.x + dx, T.y + dy, w, d, h, tile, rib, rot, k)
 
 
-def puffy(name, outline, thick, material, res=0.006, bulge_pow=0.5):
+def puffy(name, outline, thick, material, res=0.012, bulge_pow=0.5):
     """Inflate a 2D outline (x, z in metres, in the XZ plane) into a soft pillow-like solid."""
     pts = np.asarray(outline)
     lo, hi = pts.min(0) - res * 2, pts.max(0) + res * 2
     nx, nz = int((hi[0] - lo[0]) / res) + 1, int((hi[1] - lo[1]) / res) + 1
     X, Z = np.meshgrid(lo[0] + np.arange(nx) * res, lo[1] + np.arange(nz) * res)
-    inside = np.zeros_like(X, bool)  # even-odd point in polygon
+    inside = np.zeros_like(X, bool)
     for (x1, z1), (x2, z2) in zip(pts, np.roll(pts, -1, 0)):
         cond = ((z1 > Z) != (z2 > Z)) & (X < (x2 - x1) * (Z - z1) / (z2 - z1 + 1e-12) + x1)
         inside ^= cond
-    dist = np.where(inside, 1e9, 0.0)  # chamfer distance transform
+    dist = np.where(inside, 1e9, 0.0)
     for _ in range(int(max(nx, nz) / 2)):
         nd = dist.copy()
         nd[1:] = np.minimum(nd[1:], dist[:-1] + 1)
@@ -798,20 +1305,32 @@ def puffy(name, outline, thick, material, res=0.006, bulge_pow=0.5):
     for side, sgn in ((0, -1), (1, 1)):
         for j in range(nz):
             for i in range(nx):
-                if dist[j, i] > 0 or (j > 0 and dist[j - 1, i] > 0) or (i > 0 and dist[j, i - 1] > 0) or \
-                        (j > 0 and i > 0 and dist[j - 1, i - 1] > 0):
+                if dist[max(j - 1, 0):j + 2, max(i - 1, 0):i + 2].max() > 0:
                     idx[side, j, i] = len(V)
                     V.append((X[j, i], sgn * hgt[j, i], Z[j, i]))
-                    U.append(((X[j, i] - lo[0]) / (hi[0] - lo[0]), (Z[j, i] - lo[1]) / (hi[1] - lo[1])))
+                    U.append(((X[j, i] - lo[0]) / 0.25, (Z[j, i] - lo[1]) / 0.25))
         for j in range(nz - 1):
             for i in range(nx - 1):
                 q = [idx[side, j, i], idx[side, j, i + 1], idx[side, j + 1, i + 1], idx[side, j + 1, i]]
                 if min(q) >= 0 and (dist[j, i] > 0 or dist[j, i + 1] > 0 or dist[j + 1, i] > 0 or dist[j + 1, i + 1] > 0):
                     F.append(tuple(q) if side else tuple(reversed(q)))
+    # snap the rim onto the true outline (no stair-steps)
+    segs_ = list(zip(pts, np.roll(pts, -1, 0)))
+    for vi, (x_, y_, z_) in enumerate(V):
+        if abs(y_) < 1e-9:
+            best, bp = 1e9, None
+            for (ax_, az_), (bx_, bz_) in segs_:
+                dx_, dz_ = bx_ - ax_, bz_ - az_
+                t_ = max(0.0, min(1.0, ((x_ - ax_) * dx_ + (z_ - az_) * dz_) / (dx_ * dx_ + dz_ * dz_ + 1e-12)))
+                qx, qz = ax_ + dx_ * t_, az_ + dz_ * t_
+                d_ = (qx - x_) ** 2 + (qz - z_) ** 2
+                if d_ < best:
+                    best, bp = d_, (qx, qz)
+            V[vi] = (bp[0], 0.0, bp[1])
     me = mesh(name, V, F, U, material=material)
     bm = bmesh.new()
     bm.from_mesh(me)
-    bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=res * 0.01)  # zero-height rims weld the two halves
+    bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=res * 0.3)
     bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
     bm.to_mesh(me)
     bm.free()
@@ -824,20 +1343,63 @@ STOCKING = [(0.00, 0.00), (0.15, 0.00), (0.15, -0.30), (0.17, -0.36), (0.25, -0.
 CUFF = [(-0.015, 0.02), (0.165, 0.02), (0.165, -0.075), (-0.015, -0.075)]
 for i, (sx, m_) in enumerate(((FX0 + 0.08, "knit_r"), (FX1 - 0.38, "knit_g"))):
     mm = Matrix.Translation((sx, FY - 0.24, 1.17))
-    s = add(f"Stocking_{i}", puffy(f"Stocking_{i}", STOCKING, 0.07, M[m_]), mm)
+    add(f"Stocking_{i}", puffy(f"Stocking_{i}", STOCKING, 0.07, M[m_]), mm)
     add(f"StockingCuff_{i}", puffy(f"StockingCuff_{i}", CUFF, 0.085, M["cuff"], bulge_pow=0.35), mm)
-anchor("Anchor_Tree", TREE_POS)
 
-# --------------------------------------------------------------------------- export
+# --------------------------------------------------------------------------- anchors
+anchor("Anchor_Tree", TREE_POS)
+# Props built elsewhere. Convention: the prop is modelled facing its local +Y in Blender (= glTF -Z) and sits
+# on its local origin at floor level; parent/copy the anchor's world transform and it faces the right way.
+CHAIR = Vector((2.62, 0.62, 0.0))
+anchor("Anchor_Chair", CHAIR, math.radians(100))       # rocking chair by the hearth, turned toward the tree
+DOGBED = Vector((1.42, 0.72, 0.0))
+anchor("Anchor_DogBed", DOGBED, math.radians(160))     # on the rug before the fire, the dog's head toward the room
+
+# --------------------------------------------------------------------------- join per material, export
+print("join", flush=True)
+groups = {}
+for ob in list(COL.all_objects):
+    if ob.type != 'MESH' or len(ob.data.materials) != 1:
+        continue
+    groups.setdefault(ob.data.materials[0].name, []).append(ob)
+NAMES = {"LogWall": "LogWalls", "ChinkMortar": "Chinking", "HewnWood": "HewnTimber", "Fieldstone": "Chimney_Stones",
+         "StoneGrout": "Chimney_Mortar", "Iron": "Ironwork", "GiftPaper": "Gifts", "CandleWax": "Candles",
+         "WindowGlass": "Glass", "Cuff_Wool": "StockingCuffs"}
+for mname, obs in groups.items():
+    if len(obs) > 1:
+        # vertex-colour sanity: give every part a colour layer before joining (missing ones would fill black)
+        if any(o.data.color_attributes for o in obs):
+            for o in obs:
+                if not o.data.color_attributes:
+                    ca = o.data.color_attributes.new("Col", 'BYTE_COLOR', 'POINT')
+                    ca.data.foreach_set("color", np.ones(len(o.data.vertices) * 4, np.float32))
+        bpy.ops.object.select_all(action='DESELECT')
+        for o in obs:
+            o.select_set(True)
+        bpy.context.view_layer.objects.active = obs[0]
+        bpy.ops.object.join()
+    ob = obs[0]
+    if mname in NAMES:
+        ob.name = NAMES[mname]
+        ob.data.name = NAMES[mname]
+for ob in COL.all_objects:
+    if ob.type == 'MESH' and not ob.data.color_attributes:
+        pass
+
 print("export", flush=True)
 bpy.ops.object.select_all(action='DESELECT')
 for ob in COL.all_objects:
     ob.select_set(True)
 bpy.ops.export_scene.gltf(filepath=os.path.join(OUT, "cabin.glb"), export_format='GLB', use_selection=True,
                           export_yup=True, export_apply=True, export_vertex_color='ACTIVE',
-                          export_image_format='WEBP', export_image_quality=88, export_extras=True)
+                          export_image_format='WEBP', export_image_quality=86, export_extras=True)
 bpy.context.preferences.filepaths.save_version = 0
 bpy.ops.file.pack_all()
 bpy.ops.wm.save_as_mainfile(filepath=os.path.join(ROOT, "dist", "ikons_cabin.blend"), compress=True)
-tris = sum(sum(len(p.vertices) - 2 for p in ob.data.polygons) for ob in COL.all_objects if ob.type == 'MESH')
-print(f"CABIN DONE tris={tris:,}", flush=True)
+meshes = [ob for ob in COL.all_objects if ob.type == 'MESH']
+tris = sum(sum(len(p.vertices) - 2 for p in ob.data.polygons) for ob in meshes)
+print(f"CABIN DONE tris={tris:,} meshes={len(meshes)} size={os.path.getsize(os.path.join(OUT, 'cabin.glb')) / 1e6:.2f}MB",
+      flush=True)
+for ob in sorted(meshes, key=lambda o: -len(o.data.polygons)):
+    print(f"  {ob.name:24s} {ob.data.materials[0].name if ob.data.materials else '-':18s} "
+          f"{sum(len(p.vertices) - 2 for p in ob.data.polygons):7,d}")

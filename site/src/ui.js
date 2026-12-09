@@ -108,6 +108,7 @@ const CLOSE_ICON = `<svg viewBox="0 0 24 24" width="22" height="22" aria-hidden=
 
 export function createUI(root, {
   variants = [], thumb = () => '', capacity = Infinity, count = 0, target, onSubmit, onPreview,
+  mine = [], onShowMine, onCloseMine,
 } = {}) {
   const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
   const targetMs = target instanceof Date ? target.getTime() : Number(target);
@@ -159,7 +160,20 @@ export function createUI(root, {
     el('span', { class: 'ik-tag-paper' }, el('span', { class: 'ik-tag-text', text: 'Hang a wish' })));
   const countEl = el('p', { class: 'ik-count' });
   const statusEl = el('p', { class: 'ik-status', role: 'status' });
-  const hang = el('div', { class: 'ik-hang ik-fade' }, tagBtn, countEl, statusEl);
+  const mineBtn = el('button', { class: 'ik-mine', type: 'button', hidden: true });
+  const hang = el('div', { class: 'ik-hang ik-fade' }, tagBtn, countEl, mineBtn, statusEl);
+
+  /* ---------- reading your own wishes (text kept in this browser only) */
+  const readerText = el('p', { class: 'ik-reader-text' });
+  const readerMeta = el('p', { class: 'ik-reader-meta' });
+  const prevBtn = el('button', { class: 'ik-reader-nav', type: 'button', text: 'Previous' });
+  const nextBtn = el('button', { class: 'ik-reader-nav', type: 'button', text: 'Next' });
+  const readerClose = el('button', { class: 'ik-close', type: 'button', 'aria-label': 'Close your wish' });
+  readerClose.innerHTML = CLOSE_ICON;
+  const readerTitle = el('h2', { id: 'ik-reader-title', class: 'ik-reader-title', tabindex: '-1', text: 'Your wish' });
+  const reader = el('section', { class: 'ik-reader', 'aria-labelledby': 'ik-reader-title', hidden: true },
+    el('div', { class: 'ik-reader-paper' }, readerClose, readerTitle, readerText, readerMeta,
+      el('div', { class: 'ik-reader-navs' }, prevBtn, nextBtn)));
 
   /* ---------- composer */
   const ta = el('textarea', {
@@ -208,7 +222,7 @@ export function createUI(root, {
       el('p', { id: 'ik-wish-limit', class: 'visually-hidden', text: `Up to ${MAX_CHARS} characters.` }),
       counterLive),
     el('p', { id: 'ik-wish-privacy', class: 'ik-privacy',
-      text: 'Only the IKONS team will read your wish. On the tree it shows only as an ornament.' }),
+      text: 'Only the IKONS team will read your wish, and you, on this device. On the tree it shows only as an ornament.' }),
     families.length ? el('fieldset', { class: 'ik-families' }, el('legend', { text: 'Choose an ornament' }), shelf) : null,
     families.length ? el('div', { class: 'ik-chosen' },
       el('div', { class: 'ik-preview', 'aria-hidden': 'true' }, previewImg),
@@ -230,7 +244,7 @@ export function createUI(root, {
       el('img', { class: 'ik-finale-logo', src: LOGO_SRC, alt: 'IKONS', width: 190, height: 90, decoding: 'async' }),
       el('p', { class: 'ik-finale-line', text: 'Every wish on this tree took flight tonight.' })));
 
-  const main = el('main', { class: 'ik-main' }, countdown, hang, finale, dlg);
+  const main = el('main', { class: 'ik-main' }, countdown, hang, reader, finale, dlg);
   frag.append(masthead, main);
 
   /* ================================================================ count */
@@ -241,6 +255,44 @@ export function createUI(root, {
       : wishCountLabel(wishes);
     tagBtn.hidden = full;
   }
+
+  /* ================================================================ your wishes */
+  let myWishes = mine.slice(), readIdx = 0;
+  const dateFmt = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'long' });
+  function renderMine() {
+    mineBtn.hidden = !myWishes.length;
+    mineBtn.textContent = myWishes.length > 1 ? `Read your ${myWishes.length} wishes` : 'Read your wish';
+  }
+  function showWish(i) {
+    readIdx = (i + myWishes.length) % myWishes.length;
+    const w = myWishes[readIdx];
+    readerText.textContent = w.text;
+    const when = w.at ? `Hung on ${dateFmt.format(new Date(w.at))}` : 'Hung tonight';
+    readerMeta.textContent = myWishes.length > 1 ? `${when} · ${readIdx + 1} of ${myWishes.length}` : when;
+    prevBtn.hidden = nextBtn.hidden = myWishes.length < 2;
+    try { onShowMine?.(readIdx); } catch (e) { console.error(e); }
+  }
+  function openReader() {
+    if (!myWishes.length) return;
+    reader.hidden = false;
+    root.classList.add('is-reading');
+    syncInert();
+    showWish(readIdx);
+    readerTitle.focus({ preventScroll: true });
+  }
+  function closeReader() {
+    if (reader.hidden) return;
+    reader.hidden = true;
+    root.classList.remove('is-reading');
+    syncInert();
+    try { onCloseMine?.(); } catch (e) { console.error(e); }
+    mineBtn.focus({ preventScroll: true });
+  }
+  mineBtn.addEventListener('click', openReader);
+  readerClose.addEventListener('click', closeReader);
+  prevBtn.addEventListener('click', () => showWish(readIdx - 1));
+  nextBtn.addEventListener('click', () => showWish(readIdx + 1));
+  reader.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeReader(); });
 
   /* ================================================================ countdown */
   let interval = 0, alignTimer = 0, zeroFired = false, lastLabel = '';
@@ -503,11 +555,13 @@ export function createUI(root, {
   function syncInert() {
     const hidden = root.classList.contains('is-hidden') || root.classList.contains('is-finale');
     for (const n of fadeables) n.inert = hidden;
+    hang.inert = hidden || root.classList.contains('is-reading');
     finale.inert = root.classList.contains('is-hidden');
   }
 
   /* ================================================================ boot */
   renderCount();
+  renderMine();
   onInput();
   if (byName.size) selected = randomVariant();
   if (selected) selectVariant(selected, { announce: false });
@@ -518,6 +572,10 @@ export function createUI(root, {
 
   const api = {
     onZero: null,
+    setMine(list) {
+      myWishes = list.slice();
+      renderMine();
+    },
     setCount(n) {
       wishes = Math.max(0, Number(n) || 0);
       renderCount();
@@ -528,6 +586,7 @@ export function createUI(root, {
       root.classList.add('is-finale');
       stopClock();
       if (dlg.open) { dlg.close(); settle(); }
+      if (!reader.hidden) { reader.hidden = true; root.classList.remove('is-reading'); }
       syncInert();
       setTimeout(() => {
         finale.hidden = false;

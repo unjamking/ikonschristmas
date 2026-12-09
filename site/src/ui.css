@@ -818,3 +818,75 @@
   .ik-finale.is-shown .ik-finale-logo,
   .ik-finale.is-shown .ik-finale-line { animation-name: ik-fade-in; }
 }
+
+/* ================================================================ your own wishes */
+.ik-mine {
+  justify-self: start;
+  margin: 0 0 0 0.25rem;
+  padding: 0.35rem 0;
+  border: 0;
+  background: none;
+  font: 500 var(--step-0)/1.3 var(--font-body);
+  color: var(--gold);
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.25em;
+  text-shadow: var(--halo-sm);
+  cursor: pointer;
+}
+.ik-mine:hover { text-decoration-thickness: 2px; }
+.ik-mine:focus-visible { outline: 2px solid var(--gold); outline-offset: 4px; border-radius: 2px; }
+.ik-ui.is-reading .ik-hang { opacity: 0; visibility: hidden; }
+
+.ik-reader {
+  position: absolute;
+  bottom: var(--pad-bottom);
+  left: clamp(var(--pad-x), 9vw, 11rem);
+  width: min(24rem, calc(100vw - clamp(var(--pad-x), 9vw, 11rem) - var(--pad-x)));
+  pointer-events: auto;
+}
+.ik-reader[hidden] { display: none; }
+.ik-reader-paper {
+  position: relative;
+  padding: var(--space-5, 1.5rem) var(--space-5, 1.5rem) var(--space-4, 1.25rem);
+  color: var(--paper-ink);
+  background: var(--grain), linear-gradient(100deg, var(--paper) 40%, var(--paper-warm));
+  border-radius: var(--radius-sm, 4px);
+  box-shadow: 0 1.5rem 3rem -1rem rgb(0 0 0 / 0.6);
+  animation: ik-fade-up var(--dur-3) var(--ease-out);
+}
+.ik-reader .ik-close { position: absolute; top: 0.5rem; right: 0.5rem; }
+.ik-reader-title {
+  margin: 0 2rem 0.5rem 0;
+  font: 400 var(--step-0)/1.3 var(--font-body);
+  color: var(--paper-ink-soft);
+}
+.ik-reader-title:focus { outline: none; }
+.ik-reader-text {
+  margin: 0;
+  font: 400 var(--step-2)/1.25 var(--font-display);
+  text-wrap: pretty;
+  overflow-wrap: anywhere;
+  max-height: 40vh;
+  overflow: auto;
+}
+.ik-reader-meta {
+  margin: 0.75rem 0 0;
+  font-size: var(--step--1);
+  color: var(--paper-ink-soft);
+}
+.ik-reader-navs { display: flex; gap: var(--space-3, 0.75rem); margin-top: 0.75rem; }
+.ik-reader-navs:has(> :not([hidden])) { border-top: 1px solid var(--paper-rule); padding-top: 0.75rem; }
+.ik-reader-nav {
+  padding: 0.5rem 0.9rem;
+  border: 1px solid var(--paper-rule-strong);
+  border-radius: 999px;
+  background: none;
+  font: 500 var(--step--1)/1 var(--font-body);
+  color: var(--paper-ink);
+  cursor: pointer;
+}
+.ik-reader-nav[hidden] { display: none; }
+.ik-reader-nav:hover { background: color-mix(in oklch, var(--gold) 18%, transparent); }
+.ik-reader-nav:focus-visible { outline: 2px solid var(--paper-ink); outline-offset: 2px; }
+@media (prefers-reduced-motion: reduce) { .ik-reader-paper { animation: none; } }

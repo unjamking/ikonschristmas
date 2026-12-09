@@ -80,9 +80,10 @@ addEventListener('resize', () => {
 
 // ------------------------------------------------------------------ loading (real byte progress)
 const ASSETS = [  // [url, approx bytes for weighting before Content-Length arrives, label]
-  ['/models/cabin.glb', 2.5e6, 'building the cabin'],
+  ['/models/cabin.glb', 6.8e6, 'building the cabin'],
   ['/models/ikons_christmas_tree.glb', 2.65e6, 'raising the tree'],
   ['/models/ikons_wish_ornaments.glb', 1.3e6, 'unpacking ornaments'],
+  ['/models/props.glb', 2.6e6, 'waking the dog (gently)'],
 ];
 const got = ASSETS.map(() => 0), tot = ASSETS.map(a => a[1]);
 const report = (i) => loader.progress(0.92 * got.reduce((s, v) => s + v, 0) / tot.reduce((s, v) => s + v, 0), ASSETS[i][2]);
@@ -93,8 +94,8 @@ const loadGLB = (i) => new Promise((res, rej) => gltfLoader.load(ASSETS[i][0], r
   report(i);
 }, rej));
 
-const [cabinG, treeG, wishG, slotsJson, existing] = await Promise.all([
-  loadGLB(0), loadGLB(1), loadGLB(2),
+const [cabinG, treeG, wishG, propsG, slotsJson, existing] = await Promise.all([
+  loadGLB(0), loadGLB(1), loadGLB(2), loadGLB(3).catch(() => null),  // the chair and the dog are optional extras
   fetch('/models/ikons_tree_ornament_positions.json').then(r => r.json()),
   qs.has('demo') ? Promise.resolve(null) : getOrnaments().catch(() => null),  // null = no server: local-only mode
 ]);
@@ -109,12 +110,10 @@ cabin.traverse(o => {
   if (!o.isMesh) return;
   const m = o.material;
   m.envMapIntensity = 0.22;  // the room is lit by fire + tree; reflections stay for glossy things only
-  if (/LogWood|Chinking|CeilingPlanks|MantelBeam|WindowFrame/.test(m.name)) m.color.multiplyScalar(0.5);
-  if (/FieldStone|Mortar/.test(m.name)) m.color.multiplyScalar(0.6);
-  if (m.name === 'NightBackdrop') { m.emissiveIntensity = 0.55; m.fog = false; }
   if (m.name === 'Embers') m.emissiveIntensity = 3.2;
   if (m.name === 'WindowGlass' || m.name === 'Frost') o.renderOrder = 2;
   if (/Outside_/.test(o.name)) m.fog = false;
+  if (o.name === 'Outside_Trees') m.alphaToCoverage = true;  // soft cut-out edges on the forest cards
 });
 
 const tree = treeG.scene;
@@ -307,7 +306,48 @@ const variants = new Map(slotsJson.variants.map(v => {
   wishG.scene.getObjectByName('Wish_' + v.name).traverse(o => { if (o.isMesh) { meshes.push(mkInst(o.geometry, o.material)); wishMats.add(o.material); } });
   return [v.name, { ...v, meshes, used: 0 }];
 }));
+// Ornaments carry a little of their own light so they read from across the room, and catch the fire.
+const WARM = new THREE.Color(1, 0.65, 0.3);
+for (const m of wishMats) if (m.name !== 'Bulb_WarmWhite') {
+  m.userData.c0 = m.color.clone().lerp(WARM, 0.35);
+  m.emissive.copy(m.userData.c0); m.emissiveIntensity = 0.14;
+  m.envMapIntensity = 1.6;
+}
+// Edge light: the ornament's own colour brightens toward its silhouette, so each piece reads as lit glass/metal.
+for (const m of wishMats) if (m.name !== 'Bulb_WarmWhite') m.onBeforeCompile = (sh) => {
+  sh.fragmentShader = sh.fragmentShader.replace('#include <emissivemap_fragment>',
+    '#include <emissivemap_fragment>\n totalEmissiveRadiance *= .55 + 3.2 * pow(1. - saturate(dot(normal, normalize(vViewPosition))), 2.5);');
+};
+// Sparkles circling the visitor's own ornaments, so they can find them on the tree.
+const sparks = (() => {
+  const N = 7, mat = new THREE.ShaderMaterial({
+    uniforms: { uTime, uH: { value: 1 } }, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, fog: false,
+    vertexShader: `attribute float aK, aR; uniform float uTime, uH; varying float vA;
+      void main(){ float a = aK * 6.2832 + uTime * .7;
+        vec3 p = position + vec3(cos(a), .45 * sin(2. * a + uTime * .9), sin(a)) * aR * 1.55;
+        vec4 mv = modelViewMatrix * vec4(p, 1.); vA = .55 + .45 * sin(uTime * 3.1 + aK * 23.);
+        gl_PointSize = aR * .9 * projectionMatrix[1][1] * uH / -mv.z; gl_Position = projectionMatrix * mv; }`,
+    fragmentShader: `varying float vA; void main(){ vec2 q = abs(gl_PointCoord - .5) * 2.; float d = length(q);
+      float star = max(0., 1. - d * 1.6) + max(0., 1. - q.x * 6.) * max(0., 1. - q.y) + max(0., 1. - q.y * 6.) * max(0., 1. - q.x);
+      if (star <= .01) discard; gl_FragColor = vec4(vec3(1., .82, .5) * star * vA * 1.6, 1.); }`,
+  });
+  const g = new THREE.BufferGeometry(), pts = new THREE.Points(g, mat);
+  pts.frustumCulled = false; pts.renderOrder = 2;
+  treeRoot.add(pts);
+  const sizeH = () => { mat.uniforms.uH.value = renderer.domElement.height / 2; };
+  sizeH(); addEventListener('resize', sizeH);
+  return {
+    update(slotIds) {
+      const pos = [], k = [], r = [];
+      for (const id of slotIds) for (let i = 0; i < N; i++) { pos.push(...slots[id].c); k.push(i / N); r.push(slots[id].r); }
+      g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+      g.setAttribute('aK', new THREE.Float32BufferAttribute(k, 1));
+      g.setAttribute('aR', new THREE.Float32BufferAttribute(r, 1));
+    },
+  };
+})();
 const taken = new Set(), hung = [];  // hung: { slot, v, k, at }
+const isMine = new Set();  // slots holding this visitor's own wishes
 const tmp = { M: new THREE.Matrix4(), Q: new THREE.Quaternion(), P: new THREE.Vector3(), S: new THREE.Vector3() };
 const Y = new THREE.Vector3(0, 1, 0), ZERO = new THREE.Matrix4().makeScale(0, 0, 0);
 
@@ -406,17 +446,18 @@ function flyIn(h) {
   const q = new THREE.Quaternion(), qEnd = new THREE.Quaternion(), sEnd = new THREE.Vector3(), pEnd = new THREE.Vector3();
   end.decompose(pEnd, qEnd, sEnd);
   setThread(h.slot, h.v, 0);
-  const halo = new THREE.Sprite(new THREE.SpriteMaterial({ map: GLOW, color: 0xffc46a, blending: THREE.AdditiveBlending, depthWrite: false, opacity: 0.9 }));
-  halo.scale.setScalar(0.22);
-  treeRoot.add(halo);  // the wish is carried in by a little light
+  const carrier = new THREE.Sprite(new THREE.SpriteMaterial({ map: GLOW, color: 0xffc46a, blending: THREE.AdditiveBlending, depthWrite: false, opacity: 0.9 }));
+  carrier.scale.setScalar(0.22);
+  treeRoot.add(carrier);  // the wish is carried in by a little light
   flights.push({ t0: performance.now(), dur: 2400, step(t) {
     const e = t < .5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
     const a = start.clone().multiplyScalar((1 - e) ** 2).add(ctrl.clone().multiplyScalar(2 * e * (1 - e))).add(endPos.clone().multiplyScalar(e * e));
     q.setFromAxisAngle(Y, (1 - e) * 5).multiply(qEnd);
     setVariantMatrix(h.v, h.k, tmp.M.compose(a, q, sEnd.clone().multiplyScalar(0.6 + 0.4 * e)));
-    halo.position.copy(a).y -= 0.04; halo.material.opacity = 0.9 * (1 - e * e);
+    carrier.position.copy(a).y -= 0.04; carrier.material.opacity = 0.9 * (1 - e * e);
     if (t > 0.85) setThread(h.slot, h.v, (t - 0.85) / 0.15);
-  }, end() { treeRoot.remove(halo); halo.material.dispose(); setVariantMatrix(h.v, h.k, end); setThread(h.slot, h.v, 1); const w = worldEnd(); sparkle(w); focusOn(w); } });
+  }, end() { treeRoot.remove(carrier); carrier.material.dispose(); setVariantMatrix(h.v, h.k, end); setThread(h.slot, h.v, 1);
+    if (isMine.has(h.slot)) sparks.update(isMine); const w = worldEnd(); sparkle(w); focusOn(w); } });
 }
 
 // ------------------------------------------------------------------ camera moves (eased)
@@ -426,12 +467,14 @@ function moveCamera(pos, target, dur = 2200, then) {
   camMove = { p0: camera.position.clone(), t0v: controls.target.clone(), p1: pos.clone(), t1: target.clone(), start: performance.now(), dur, then };
 }
 let returnTimer;
-function focusOn(worldPos) {
+let holding = false;  // camera parked on one of the visitor's wishes while they read it
+function focusOn(worldPos, hold = false) {
   clearTimeout(returnTimer);
+  holding = hold;
   controls.autoRotate = false;
   const out = worldPos.clone().sub(tree.position).setY(0).normalize();
   const pos = worldPos.clone().add(out.multiplyScalar(0.95)).add(new THREE.Vector3(0, 0.12, 0)).lerp(camera.position, 0.12);
-  moveCamera(pos, worldPos, 2000, () => { returnTimer = setTimeout(() => moveCamera(HOME.pos, HOME.target, 2600), 3500); });
+  moveCamera(pos, worldPos, 2000, () => { if (!hold) returnTimer = setTimeout(() => moveCamera(HOME.pos, HOME.target, 2600), 3500); });
 }
 
 // ------------------------------------------------------------------ finale: the wishes take flight
@@ -506,6 +549,27 @@ function stepFinale(now) {
   g.attributes.position.needsUpdate = true;
 }
 
+// ------------------------------------------------------------------ the visitor's own wishes
+// The text never leaves the server except to the admin; a copy stays in this browser so its author can reread it.
+const MINE_KEY = 'ikons-christmas-2026-wishes';
+const sameWish = (w, h) => h.slot === w.slot && h.v.name === w.variant && (!w.at || h.at === Date.parse(w.at));
+let mine = [];
+try { mine = JSON.parse(localStorage.getItem(MINE_KEY)) || []; } catch { /* storage blocked: nothing remembered */ }
+mine = mine.filter(w => hung.some(h => sameWish(w, h)));
+const saveMine = () => { try { localStorage.setItem(MINE_KEY, JSON.stringify(mine)); } catch { /* private mode */ } };
+for (const w of mine) isMine.add(w.slot);
+sparks.update(isMine);
+function showMine(i) {
+  const h = hung.find(h => sameWish(mine[i], h));
+  if (!h) return;
+  presentSlot(h.slot);
+  const keep = tree.rotation.y;  // where will the ornament be once the tree has turned?
+  tree.rotation.y = turn.to; tree.updateMatrixWorld(true);
+  const p = treeRoot.localToWorld(new THREE.Vector3().fromArray(slots[h.slot].c));
+  tree.rotation.y = keep; tree.updateMatrixWorld(true);
+  focusOn(p, true);
+}
+
 // ------------------------------------------------------------------ UI
 const ui = createUI(document.getElementById('ui'), {
   variants: [...variants.values()].map(({ name, family, w, tail, face, clip }) => ({ name, family, w, tail, face, clip })),
@@ -513,6 +577,9 @@ const ui = createUI(document.getElementById('ui'), {
   capacity: CAP,
   count: hung.length,
   target: TARGET,
+  mine: mine.map(({ text, at }) => ({ text, at })),
+  onShowMine: showMine,
+  onCloseMine() { holding = false; moveCamera(HOME.pos, HOME.target, 2600); },
   async onSubmit(text, variantName) {
     let res;
     if (offline) {  // no server (static preview): hang locally so the experience still works
@@ -520,8 +587,14 @@ const ui = createUI(document.getElementById('ui'), {
       if (s < 0) throw Object.assign(new Error("That ornament doesn't fit anywhere left on the tree. Try a round one."), { status: 409 });
       res = { slot: s, variant: variantName };
     } else res = await postWish(text, variantName);
+    isMine.add(res.slot);
     const h = hang(res.slot, res.variant);
-    if (h) flyIn(h);
+    if (h) {
+      flyIn(h);
+      mine.push({ slot: res.slot, variant: res.variant, text, at: res.at });
+      saveMine();
+      ui.setMine(mine.map(({ text, at }) => ({ text, at })));
+    }
     ui.setCount(hung.length);
     return res;
   },
@@ -540,6 +613,73 @@ if (!offline) setInterval(async () => {
     if (added) ui.setCount(hung.length);
   } catch { /* offline for a moment: try again next tick */ }
 }, 20000);
+
+// ------------------------------------------------------------------ the rocking chair and the sleeping dog
+// Props face their local +Z; yaw is the world heading (0 = toward the default camera's side of the room).
+function placeAt(obj, anchorName, yawDeg) {
+  const a = obj && cabin.getObjectByName(anchorName);
+  if (!a) return null;
+  const holder = new THREE.Group();
+  a.getWorldPosition(holder.position);
+  holder.rotation.y = THREE.MathUtils.degToRad(yawDeg);
+  obj.position.set(0, 0, 0); obj.quaternion.identity();
+  holder.add(obj);
+  scene.add(holder);
+  return obj;
+}
+const chair = placeAt(propsG?.scene.getObjectByName('RockingChair'), 'Anchor_Chair', -70);  // three-quarters to the fire
+const dog = placeAt(propsG?.scene.getObjectByName('DogBed'), 'Anchor_DogBed', -15);  // sleeping face toward the visitor
+// rocking = the rocker arc rolling on the floor: turn by θ about the arc centre (R above the floor), roll forward Rθ
+const rock = { R: chair?.userData.rockRadius || 0.9, th: 0, w: 0, M: new THREE.Matrix4() };
+function stepChair(dt) {
+  if (!chair) return;
+  rock.w += (-((2 * Math.PI * 0.55) ** 2) * rock.th - 0.55 * rock.w) * dt;
+  rock.th = Math.max(-0.22, Math.min(0.22, rock.th + rock.w * dt));
+  const R = rock.R;
+  chair.matrixAutoUpdate = false;
+  chair.matrix.makeTranslation(0, R, R * rock.th).multiply(rock.M.makeRotationX(rock.th)).multiply(new THREE.Matrix4().makeTranslation(0, -R, 0));
+  chair.matrixWorldNeedsUpdate = true;
+}
+const dogParts = dog && {
+  body: dog.getObjectByName('Dog_Body'), head: dog.getObjectByName('Dog_Head'), tail: dog.getObjectByName('Dog_Tail'),
+  ears: [dog.getObjectByName('Dog_Ear_L'), dog.getObjectByName('Dog_Ear_R')].filter(Boolean), pet: -1e9,
+};
+if (dogParts) for (const o of [dogParts.body, dogParts.head, dogParts.tail, ...dogParts.ears]) if (o) o.userData.rest = { q: o.quaternion.clone(), s: o.scale.clone() };
+const tmpQ = new THREE.Quaternion(), X = new THREE.Vector3(1, 0, 0), Z = new THREE.Vector3(0, 0, 1);
+function stepDog(t, now) {
+  if (!dogParts) return;
+  const { body, head, tail, ears } = dogParts, since = (now - dogParts.pet) / 1000;
+  const br = reduceMotion ? 0 : Math.sin(t * 2 * Math.PI * 0.25);  // slow sleepy breathing
+  if (body) body.scale.copy(body.userData.rest.s).multiply(tmpS.set(1 + 0.02 * br, 1 + 0.02 * br, 1));
+  const lift = since < 2.6 ? Math.sin(Math.PI * since / 2.6) : 0;  // a sleepy head lift when petted…
+  if (head) head.quaternion.copy(head.userData.rest.q).multiply(tmpQ.setFromAxisAngle(X, -0.14 * lift));
+  const wag = since < 2.2 ? Math.sin(since * 14) * (1 - since / 2.2) : 0;  // …and a few tail thumps
+  if (tail) tail.quaternion.copy(tail.userData.rest.q).multiply(tmpQ.setFromAxisAngle(Y, 0.25 * wag));
+  ears.forEach((e, i) => e.quaternion.copy(e.userData.rest.q).multiply(tmpQ.setFromAxisAngle(Z, since < 0.5 ? Math.sin(since * 25) * 0.2 * (i ? -1 : 1) : 0)));
+}
+const tmpS = new THREE.Vector3();
+// click (not drag) on the chair or the dog
+const picker = new THREE.Raycaster(), ndc = new THREE.Vector2(), pickables = [chair, dog].filter(Boolean);
+const hit = (e) => {
+  ndc.set(e.clientX / innerWidth * 2 - 1, -e.clientY / innerHeight * 2 + 1);
+  picker.setFromCamera(ndc, camera);
+  const h = picker.intersectObjects(pickables, true)[0];
+  if (!h) return null;
+  let o = h.object; while (o && o !== chair && o !== dog) o = o.parent;
+  return o;
+};
+let downAt = null;
+renderer.domElement.addEventListener('pointerdown', (e) => { downAt = [e.clientX, e.clientY]; });
+renderer.domElement.addEventListener('pointerup', (e) => {
+  if (!downAt || Math.hypot(e.clientX - downAt[0], e.clientY - downAt[1]) > 6 || finale.on) return;
+  const o = hit(e);
+  if (o === chair) rock.w += (rock.th >= 0 ? 1 : -1) * 0.9;  // a push in the direction it is already going
+  if (o === dog) dogParts.pet = performance.now();
+});
+renderer.domElement.addEventListener('pointermove', (e) => {
+  if (e.buttons || !pickables.length) return;
+  renderer.domElement.style.cursor = hit(e) ? 'pointer' : '';
+});
 
 // ------------------------------------------------------------------ loop
 const clock = new THREE.Clock();
@@ -565,7 +705,7 @@ function frame() {
     controls.target.lerpVectors(camMove.t0v, camMove.t1, e);
     if (k >= 1) { const then = camMove.then; camMove = null; then?.(); }
   }
-  if (!controls.autoRotate && !finale.on && !reduceMotion && now - idleAt > 12000 && !camMove) controls.autoRotate = true;
+  if (!controls.autoRotate && !finale.on && !reduceMotion && now - idleAt > 12000 && !camMove && !holding) controls.autoRotate = true;
   if (controls.autoRotate) {  // gentle back-and-forth sway inside the azimuth limits
     const az = controls.getAzimuthalAngle();
     // positive speed decreases the azimuth: turn back whenever we reach either side
@@ -578,6 +718,9 @@ function frame() {
     if (k >= 1) turn = null;
   }
   starNode.rotation.y = starYaw - tree.rotation.y;  // the topper always faces the room
+  const dt = Math.min(0.05, (now - (frame.last || now)) / 1000); frame.last = now;
+  stepChair(dt);
+  stepDog(t, now);
   if (finale.on) stepFinale(now);
   if (!camMove || finale.on) controls.update(); else camera.lookAt(controls.target);
   composer.render();

@@ -1,0 +1,113 @@
+{
+ "meshes": {
+  "Trunk": {
+   "tris": 1680,
+   "instances": 1,
+   "total": 1680
+  },
+  "Branches": {
+   "tris": 31176,
+   "instances": 1,
+   "total": 31176
+  },
+  "Bow": {
+   "tris": 2240,
+   "instances": 7,
+   "total": 15680
+  },
+  "Sprig_0_inner": {
+   "tris": 162,
+   "instances": 2038,
+   "total": 330156
+  },
+  "Sprig_2_inner": {
+   "tris": 182,
+   "instances": 2025,
+   "total": 368550
+  },
+  "Sprig_1_inner": {
+   "tris": 138,
+   "instances": 2093,
+   "total": 288834
+  },
+  "Sprig_1_mid": {
+   "tris": 138,
+   "instances": 1273,
+   "total": 175674
+  },
+  "Sprig_0_mid": {
+   "tris": 162,
+   "instances": 1205,
+   "total": 195210
+  },
+  "Sprig_2_mid": {
+   "tris": 182,
+   "instances": 1253,
+   "total": 228046
+  },
+  "Sprig_0_outer": {
+   "tris": 162,
+   "instances": 346,
+   "total": 56052
+  },
+  "Sprig_2_outer": {
+   "tris": 182,
+   "instances": 348,
+   "total": 63336
+  },
+  "Sprig_1_outer": {
+   "tris": 138,
+   "instances": 335,
+   "total": 46230
+  },
+  "FairyWire": {
+   "tris": 9936,
+   "instances": 1,
+   "total": 9936
+  },
+  "Bulb_gold": {
+   "tris": 72,
+   "instances": 129,
+   "total": 9288
+  },
+  "BulbSocket": {
+   "tris": 30,
+   "instances": 415,
+   "total": 12450
+  },
+  "Bulb_warm": {
+   "tris": 72,
+   "instances": 286,
+   "total": 20592
+  },
+  "Star": {
+   "tris": 40,
+   "instances": 1,
+   "total": 40
+  },
+  "StarMount": {
+   "tris": 16,
+   "instances": 1,
+   "total": 16
+  },
+  "TreeSkirt": {
+   "tris": 7488,
+   "instances": 1,
+   "total": 7488
+  },
+  "SkirtTrim": {
+   "tris": 2304,
+   "instances": 1,
+   "total": 2304
+  }
+ },
+ "sprigs": 10916,
+ "primaries": 117,
+ "twigs": 4088,
+ "bulbs": 415,
+ "bows": 7,
+ "static_ornaments": {},
+ "wish_slots": 230,
+ "total_tris": 1862738,
+ "unique_tris": 56500
+}

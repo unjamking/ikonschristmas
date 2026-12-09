@@ -1351,9 +1351,12 @@ for minR, oR, n, gap, pool0 in TIERS:
         took += 1
 # wish slots: same pockets, balls capped at WISH_MAX (internally tangent at the top -> stays inside the
 # validated larger ball), packed around the curated decor for capacity
-WISH_MAX = 0.034
+WISH_MAX = float(os.environ.get("IKONS_WISH_MAX", 0.034))
+WISH_MIN = float(os.environ.get("IKONS_WISH_MIN", 0))  # web build: skip pockets too small to read from the room
 wc = []
 for a, R, c, d in cands:
+    if R < WISH_MIN:
+        continue
     R2 = min(R, WISH_MAX)
     c2 = a - UP * center_off(R2, d)
     if R2 == R or clear(c2, R2):
