@@ -12,21 +12,21 @@
 
 [[redirects]]
   from = "/api/*"
-  to = "https://RENDER_HOST/api/:splat"
+  to = "https://ikons-wishes.onrender.com/api/:splat"
   status = 200
   force = true
   signed = "PROXY_SECRET"
 
 [[redirects]]
   from = "/admin"
-  to = "https://RENDER_HOST/admin"
+  to = "https://ikons-wishes.onrender.com/admin"
   status = 200
   force = true
   signed = "PROXY_SECRET"
 
 [[redirects]]
   from = "/admin/*"
-  to = "https://RENDER_HOST/admin/:splat"
+  to = "https://ikons-wishes.onrender.com/admin/:splat"
   status = 200
   force = true
   signed = "PROXY_SECRET"

@@ -45,7 +45,7 @@ Slot data is read from `dist/models/ikons_tree_ornament_positions.json`. If that
 - **Render (free plan)** runs `server.mjs`: a web service with root directory `site`, start command `node server.mjs` and health check `/api/ornaments`. A free instance has no persistent disk and sleeps after 15 idle minutes (the next visitor waits about a minute), so the wishes live on **Turso** (hosted SQLite, free plan) instead of `wishes.db`.
   - Environment: `TURSO_DATABASE_URL` (`libsql://...`), `TURSO_AUTH_TOKEN`, `ADMIN_PASSWORD`, `PROXY_SECRET`, `ALLOWED_ORIGINS=https://<your-site>.netlify.app` (plus any custom domain, comma-separated), `NODE_VERSION=22`.
   - Without `TURSO_DATABASE_URL` the server uses `DATA_DIR/wishes.db`, as in development.
-- **Netlify** builds and serves the site using `../netlify.toml`, which proxies `/api/*` and `/admin*` to Render. Replace `RENDER_HOST` there with the service's `*.onrender.com` host, and set `PROXY_SECRET` in the Netlify site's environment to the same value as on Render.
+- **Netlify** builds and serves the site using `../netlify.toml`, which proxies `/api/*` and `/admin*` to Render. The backend is `ikons-wishes.onrender.com`. Set `PROXY_SECRET` in the Netlify site's environment to the same value as on Render.
 - With `PROXY_SECRET` set, the backend accepts only requests that carry Netlify's `x-nf-sign` signature (the health check excepted), and it takes the visitor's IP from `x-nf-client-connection-ip`.
 
 ## Deploy behind a reverse proxy
