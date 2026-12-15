@@ -1,0 +1,32 @@
+# Frontend on Netlify; the wish API runs on Render (site/server.mjs) and is proxied here, so the
+# browser only ever talks to this site. `signed` makes Netlify add an x-nf-sign JWS made with the
+# PROXY_SECRET environment variable (set it on Netlify AND on Render, same value); the backend
+# rejects anything unsigned.
+[build]
+  base = "site"
+  command = "npm run build"
+  publish = "dist"
+
+[build.environment]
+  NODE_VERSION = "22"
+
+[[redirects]]
+  from = "/api/*"
+  to = "https://RENDER_HOST/api/:splat"
+  status = 200
+  force = true
+  signed = "PROXY_SECRET"
+
+[[redirects]]
+  from = "/admin"
+  to = "https://RENDER_HOST/admin"
+  status = 200
+  force = true
+  signed = "PROXY_SECRET"
+
+[[redirects]]
+  from = "/admin/*"
+  to = "https://RENDER_HOST/admin/:splat"
+  status = 200
+  force = true
+  signed = "PROXY_SECRET"

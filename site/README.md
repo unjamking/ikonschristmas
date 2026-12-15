@@ -24,6 +24,9 @@ node --test server.test.mjs
 | `PORT`           | `8787`       | Port to listen on. |
 | `ADMIN_PASSWORD` | unset        | Enables `/admin` (HTTP Basic auth, any username). If it isn't set, `/admin` returns 503 and the server logs a warning at startup. |
 | `DATA_DIR`       | `site/data`  | Where `wishes.db` (SQLite, every wish) and `salt` live. Back up both (`sqlite3 wishes.db ".backup copy.db"` is safe while running). An old `wishes.json` is imported automatically on first start. Keep this directory out of git and out of `dist/`. |
+| `TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN` | unset | Keep the wishes on Turso (hosted SQLite, over HTTPS) instead of `DATA_DIR/wishes.db`. For hosts with no persistent disk. |
+| `PROXY_SECRET`   | unset        | Accept only requests signed by the Netlify proxy (`x-nf-sign`); the client IP then comes from `x-nf-client-connection-ip`. `GET /api/ornaments` stays open as the health check. |
+| `ALLOWED_ORIGINS` | unset       | Comma-separated extra origins allowed to POST and DELETE, such as the Netlify site in front. |
 | `TRUST_PROXY`    | unset        | Set to `1` only behind a reverse proxy. The server then takes the client IP from the first `X-Forwarded-For` entry and checks `Origin` against `X-Forwarded-Host` when that header is present. |
 
 Slot data is read from `dist/models/ikons_tree_ornament_positions.json`. If that file is missing, the server uses the copy in `public/models/`.
@@ -36,6 +39,14 @@ Slot data is read from `dist/models/ikons_tree_ornament_positions.json`. If that
 - `GET /admin/wishes.csv`: CSV export.
 - `DELETE /admin/wish/:id`: removes a wish and frees its slot.
 - Every other path is a static file from `dist/`.
+
+## Deploy: Netlify (site) + Render (wish API)
+
+- **Render (free plan)** runs `server.mjs`: a web service with root directory `site`, start command `node server.mjs` and health check `/api/ornaments`. A free instance has no persistent disk and sleeps after 15 idle minutes (the next visitor waits about a minute), so the wishes live on **Turso** (hosted SQLite, free plan) instead of `wishes.db`.
+  - Environment: `TURSO_DATABASE_URL` (`libsql://...`), `TURSO_AUTH_TOKEN`, `ADMIN_PASSWORD`, `PROXY_SECRET`, `ALLOWED_ORIGINS=https://<your-site>.netlify.app` (plus any custom domain, comma-separated), `NODE_VERSION=22`.
+  - Without `TURSO_DATABASE_URL` the server uses `DATA_DIR/wishes.db`, as in development.
+- **Netlify** builds and serves the site using `../netlify.toml`, which proxies `/api/*` and `/admin*` to Render. Replace `RENDER_HOST` there with the service's `*.onrender.com` host, and set `PROXY_SECRET` in the Netlify site's environment to the same value as on Render.
+- With `PROXY_SECRET` set, the backend accepts only requests that carry Netlify's `x-nf-sign` signature (the health check excepted), and it takes the visitor's IP from `x-nf-client-connection-ip`.
 
 ## Deploy behind a reverse proxy
 

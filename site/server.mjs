@@ -3,7 +3,8 @@
 // Zero dependencies, Node >= 22.13 (built-in node:sqlite). One file: JSON API, admin pages, static
 // file server for dist/. Every wish is stored in DATA_DIR/wishes.db (SQLite).
 //
-//   node server.mjs                 PORT, ADMIN_PASSWORD, DATA_DIR, TRUST_PROXY from the environment
+//   node server.mjs                 PORT, ADMIN_PASSWORD, DATA_DIR, TRUST_PROXY, PROXY_SECRET,
+//                                   ALLOWED_ORIGINS, TURSO_DATABASE_URL, TURSO_AUTH_TOKEN from the environment
 //   import { createServer } ...     for tests (see server.test.mjs)
 //
 // Privacy model: wish TEXT is write-only for the public. Only /admin (HTTP Basic auth) can read it.
@@ -222,10 +223,41 @@ function openWishDb(dataDir) {
   }
   const all = () => db.prepare('SELECT id, slot, variant, text, at, ip_hash AS ipHash FROM wishes ORDER BY n').all();
   return {
-    db,
     all,
     add: (w) => insert.run(w.id, w.slot, w.variant, w.text, w.at, w.ipHash),
     remove: (id) => db.prepare('DELETE FROM wishes WHERE id = ?').run(id),
+    close: () => db.close(),
+  };
+}
+
+// The same table on Turso (hosted SQLite), over its HTTP API: for hosts with no persistent disk,
+// such as Render's free plan. TURSO_DATABASE_URL (libsql://... or https://...) + TURSO_AUTH_TOKEN.
+async function openTursoDb(url, token) {
+  const endpoint = url.replace(/^libsql:/, 'https:').replace(/\/+$/, '') + '/v2/pipeline';
+  const arg = (v) => (typeof v === 'number' ? { type: 'integer', value: String(v) } : { type: 'text', value: String(v) });
+  const run = async (sql, args = []) => {
+    const r = await fetch(endpoint, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ requests: [{ type: 'execute', stmt: { sql, args: args.map(arg) } }, { type: 'close' }] }),
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!r.ok) throw new Error(`Turso HTTP ${r.status}: ${(await r.text()).slice(0, 200)}`);
+    const res = (await r.json()).results[0];
+    if (res.type !== 'ok') throw new Error(`Turso: ${res.error?.message}`);
+    const { cols, rows } = res.response.result;
+    return rows.map((row) => Object.fromEntries(cols.map((c, i) =>
+      [c.name, row[i].type === 'integer' ? Number(row[i].value) : row[i].value])));
+  };
+  await run(`CREATE TABLE IF NOT EXISTS wishes (
+    n INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, slot INTEGER NOT NULL UNIQUE,
+    variant TEXT NOT NULL, text TEXT NOT NULL, at TEXT NOT NULL, ip_hash TEXT NOT NULL)`);
+  return {
+    all: () => run('SELECT id, slot, variant, text, at, ip_hash AS ipHash FROM wishes ORDER BY n'),
+    add: (w) => run('INSERT INTO wishes (id, slot, variant, text, at, ip_hash) VALUES (?, ?, ?, ?, ?, ?)',
+      [w.id, w.slot, w.variant, w.text, w.at, w.ipHash]),
+    remove: (id) => run('DELETE FROM wishes WHERE id = ?', [id]),
+    close: () => {},
   };
 }
 
@@ -262,6 +294,9 @@ export async function createServer({
   distDir = path.join(HERE, 'dist'),
   adminPassword = '',
   trustProxy = false,
+  proxySecret = '',     // set: only requests signed by a Netlify proxy (x-nf-sign) get through
+  allowedOrigins = [],  // extra Origins allowed to POST/DELETE, e.g. the Netlify site in front
+  turso = null,         // { url, token }: keep wishes on Turso instead of DATA_DIR/wishes.db
   log = true,
 } = {}) {
   dataDir = path.resolve(dataDir);
@@ -270,8 +305,8 @@ export async function createServer({
 
   const positions = await loadPositions(positionsPath);
   const salt = await loadSalt(dataDir);
-  const store = openWishDb(dataDir);
-  let wishes = store.all(); // in-memory mirror of the database, replaced only after a successful write
+  const store = turso ? await openTursoDb(turso.url, turso.token) : openWishDb(dataDir);
+  let wishes = await store.all(); // in-memory mirror of the database, replaced only after a successful write
 
   const adminDigest = adminPassword ? sha256(adminPassword) : null;
   if (!adminPassword && log) console.warn('[ikons] ADMIN_PASSWORD is not set: /admin is disabled (503).');
@@ -289,7 +324,26 @@ export async function createServer({
     return run;
   };
 
+  // Netlify signed proxy: x-nf-sign is a JWS (HS256) made with proxySecret. Only the signature
+  // and exp are checked, so a request that skips Netlify and goes straight to the backend fails.
+  const signedOk = (req) => {
+    const [h, p, sig] = String(req.headers['x-nf-sign'] || '').split('.');
+    if (!sig) return false;
+    const want = crypto.createHmac('sha256', proxySecret).update(h + '.' + p).digest('base64url');
+    if (want.length !== sig.length || !crypto.timingSafeEqual(Buffer.from(want), Buffer.from(sig))) return false;
+    try {
+      const { exp } = JSON.parse(Buffer.from(p, 'base64url').toString('utf8'));
+      return !exp || exp * 1000 > Date.now();
+    } catch {
+      return false;
+    }
+  };
+
   const clientIp = (req) => {
+    if (proxySecret) {  // signed by Netlify (checked in the router), so its client-IP header is honest
+      const ip = String(req.headers['x-nf-client-connection-ip'] || '').trim();
+      if (ip) return ip;
+    }
     if (trustProxy) {
       const first = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
       if (first) return first;
@@ -303,6 +357,7 @@ export async function createServer({
   const originOk = (req) => {
     const origin = req.headers.origin;
     if (origin === undefined) return true;
+    if (allowedOrigins.includes(origin.toLowerCase())) return true;
     const fwdHost = trustProxy && req.headers['x-forwarded-host'];
     const host = String(fwdHost ? fwdHost.split(',')[0] : req.headers.host || '').trim().toLowerCase();
     try {
@@ -397,7 +452,7 @@ export async function createServer({
         throw httpError(409, somethingFits ? MSG.doesNotFit : MSG.treeFull);
       }
       const wish = { id: crypto.randomUUID(), slot: slot.id, variant: variant.name, text, at: new Date().toISOString(), ipHash: hash };
-      store.add(wish);
+      await store.add(wish);
       wishes = [...wishes, wish];
       return wish;
     });
@@ -450,7 +505,7 @@ export async function createServer({
       const removed = await enqueue(async () => {
         const target = wishes.find((w) => w.id === id);
         if (!target) return null;
-        store.remove(id);
+        await store.remove(id);
         wishes = wishes.filter((w) => w !== target);
         return target;
       });
@@ -674,6 +729,8 @@ ${rows}
   // ---- router
 
   async function route(req, res, pathname) {
+    const healthCheck = pathname === '/api/ornaments' && (req.method === 'GET' || req.method === 'HEAD');
+    if (proxySecret && !healthCheck && !signedOk(req)) return sendJson(res, 403, { error: MSG.badOrigin });
     if (pathname === '/api/ornaments') {
       if (req.method === 'GET' || req.method === 'HEAD') return getOrnaments(res);
       return sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'GET, HEAD' });
@@ -721,7 +778,7 @@ ${rows}
   });
 
   server.flush = () => writeChain;
-  server.on('close', () => { clearInterval(sweeper); writeChain.then(() => store.db.close()); });
+  server.on('close', () => { clearInterval(sweeper); writeChain.then(() => store.close()); });
   return server;
 }
 
@@ -733,6 +790,11 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
     dataDir: process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : undefined,
     adminPassword: process.env.ADMIN_PASSWORD || '',
     trustProxy: process.env.TRUST_PROXY === '1',
+    proxySecret: process.env.PROXY_SECRET || '',
+    turso: process.env.TURSO_DATABASE_URL
+      ? { url: process.env.TURSO_DATABASE_URL, token: process.env.TURSO_AUTH_TOKEN || '' }
+      : null,
+    allowedOrigins: (process.env.ALLOWED_ORIGINS || '').split(',').map((o) => o.trim().toLowerCase()).filter(Boolean),
   });
   const port = Number(process.env.PORT) || 8787;
   server.listen(port, () => console.log(`[ikons] listening on http://localhost:${port}`));

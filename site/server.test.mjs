@@ -393,3 +393,70 @@ test('an old wishes.json is imported into the database once', async () => {
   assert.ok(existsSync(path.join(dataDir, 'wishes.json.imported')));
   await fs.rm(root, { recursive: true, force: true });
 });
+
+test('PROXY_SECRET: only Netlify-signed requests get through; ALLOWED_ORIGINS passes the CSRF check', async () => {
+  const crypto = await import('node:crypto');
+  const SECRET = 'netlify-signing-secret';
+  const b64 = (o) => Buffer.from(JSON.stringify(o)).toString('base64url');
+  const sign = (payload, key = SECRET) => {
+    const hp = b64({ alg: 'HS256', typ: 'JWT' }) + '.' + b64(payload);
+    return hp + '.' + crypto.createHmac('sha256', key).update(hp).digest('base64url');
+  };
+  const s = await start({ proxySecret: SECRET, allowedOrigins: ['https://ikons.netlify.app'] });
+  try {
+    const variant = POSITIONS.variants[0].name;
+    const origin = { origin: 'https://ikons.netlify.app' };
+    const good = sign({ iss: 'netlify', exp: Math.floor(Date.now() / 1000) + 60 });
+    assert.equal((await s.request('GET', '/api/ornaments')).status, 200); // health check stays open
+    assert.equal((await s.wish('a', variant, undefined, origin)).status, 403); // unsigned: straight to the backend
+    assert.equal((await s.wish('a', variant, undefined, { ...origin, 'x-nf-sign': sign({}, 'wrong') })).status, 403);
+    assert.equal((await s.wish('a', variant, undefined, { ...origin, 'x-nf-sign': sign({ exp: 1 }) })).status, 403);
+    assert.equal((await s.wish('a', variant, undefined, { origin: 'https://evil.example', 'x-nf-sign': good })).status, 403);
+    assert.equal((await s.wish('a', variant, undefined, { ...origin, 'x-nf-sign': good })).status, 201);
+    assert.equal((await s.request('GET', '/admin', { headers: s.auth })).status, 403); // admin also needs the proxy
+    assert.equal((await s.request('GET', '/admin', { headers: { ...s.auth, 'x-nf-sign': good } })).status, 200);
+  } finally {
+    await s.close();
+  }
+});
+
+test('Turso store: wishes go through the HTTP pipeline API and survive a restart', async () => {
+  // A stand-in for Turso's /v2/pipeline endpoint, backed by an in-memory SQLite database.
+  const db = new DatabaseSync(':memory:');
+  let auth;
+  const fake = http.createServer((req, res) => {
+    auth = req.headers.authorization;
+    let body = '';
+    req.on('data', (c) => (body += c));
+    req.on('end', () => {
+      const { stmt } = JSON.parse(body).requests[0];
+      const st = db.prepare(stmt.sql);
+      const args = (stmt.args || []).map((a) => (a.type === 'integer' ? Number(a.value) : a.value));
+      const cols = st.columns().map((c) => ({ name: c.name })); // empty for INSERT/DELETE/CREATE
+      const rows = cols.length ? st.all(...args) : (st.run(...args), []);
+      const cell = (v) => (typeof v === 'number' ? { type: 'integer', value: String(v) } : { type: 'text', value: v });
+      res.end(JSON.stringify({ results: [{ type: 'ok', response: { type: 'execute', result: {
+        cols, rows: rows.map((r) => cols.map((c) => cell(r[c.name]))) } } }, { type: 'ok' }] }));
+    });
+  });
+  await new Promise((r) => fake.listen(0, '127.0.0.1', r));
+  const turso = { url: `http://127.0.0.1:${fake.address().port}`, token: 'tok' };
+  let s;
+  try {
+    const variant = POSITIONS.variants[0].name;
+    s = await start({ turso });
+    assert.equal((await s.wish('kept in turso', variant)).status, 201);
+    await s.close();
+    s = null;
+    s = await start({ turso }); // fresh data dir: only Turso remembers
+    const pub = await s.request('GET', '/api/ornaments');
+    assert.equal(pub.json.count, 1);
+    const csv = await s.request('GET', '/admin/wishes.csv', { headers: s.auth });
+    assert.match(csv.text, /kept in turso/);
+    assert.equal(auth, 'Bearer tok');
+  } finally {
+    await s?.close();
+    fake.closeAllConnections();
+    fake.close();
+  }
+});
