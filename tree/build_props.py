@@ -245,15 +245,15 @@ def tex_knit(N=1024):
     return save("knit_albedo", alb), nmap("knit_normal", h + 0.15 * fuzz, 2.6, 1)
 
 
-def tex_sherpa(N=512):
+def tex_sherpa(N=512, name="sherpa", lo=(0.20, 0.155, 0.10), hi=(0.46, 0.39, 0.29)):
     """Cream sherpa fleece: tight curly nubs."""
     a = fft_noise(N, N, 0.9, 1, 1, 41)
     b = fft_noise(N, N, 1.4, 1, 1, 42)
     yy, xx = np.mgrid[0:N, 0:N] / N
     curls = np.sin((xx * 60 + 4 * b) * 2 * math.pi) * np.sin((yy * 60 + 4 * a) * 2 * math.pi)
     h = np.clip(0.5 + 0.5 * curls, 0, 1) ** 1.5 * 0.6 + 0.4 * a
-    alb = lerp3((0.20, 0.155, 0.10), (0.46, 0.39, 0.29), np.clip(0.3 + 0.7 * h, 0, 1))
-    return save("sherpa_albedo", alb), nmap("sherpa_normal", h, 4.0, 1)
+    alb = lerp3(lo, hi, np.clip(0.3 + 0.7 * h, 0, 1))
+    return save(name + "_albedo", alb), nmap(name + "_normal", h, 4.0, 1)
 
 
 def tex_fur(N=1024):
@@ -275,7 +275,7 @@ def tex_fur(N=1024):
     return save("fur_albedo", alb), nmap("fur_normal", hn, 9.0, 1), save("fur_rough", rough, True)
 
 
-def tex_fur_cards(N=512, cols=4):
+def tex_fur_cards(N=512, cols=4, name="fur_cards", tint=(0.72, 0.38, 0.10)):
     """Hair-clump cards: 4 variants side by side; root at v=0 (bottom), tips at v=1. RGB = lightest coat tone
     darkening toward the root; A = strand coverage (alpha-tested at 0.5)."""
     g = np.random.default_rng(71)
@@ -308,8 +308,8 @@ def tex_fur_cards(N=512, cols=4):
                 L[y0i:y1i, x0i:x1i][m] = lum
                 A[y0i:y1i, x0i:x1i] = np.maximum(sub, a)
     L = np.where(A > 0, L, blur(L, 2) * 1.2)
-    alb = np.clip(L, 0, 1.1)[..., None] * np.array([0.72, 0.38, 0.10])
-    return save("fur_cards", np.clip(alb, 0, 1), alpha=np.clip(A * 1.15, 0, 1))
+    alb = np.clip(L, 0, 1.1)[..., None] * np.array(tint)
+    return save(name, np.clip(alb, 0, 1), alpha=np.clip(A * 1.15, 0, 1))
 
 
 def tex_nose(N=256):
@@ -1568,7 +1568,7 @@ def sculpt(name, prims, lo, hi, h, smooth=4, fur=None, target=None):
     return V, F
 
 
-def fur_cards(ob, bones, n, len_fn, seed, lift=(0.18, 0.5), wk=0.62, droop=0.35, roll=40):
+def fur_cards(ob, bones, n, len_fn, seed, lift=(0.18, 0.5), wk=0.62, droop=0.35, roll=40, base=None):
     """Alpha-tested hair-clump cards rooted on ob's surface, combed along the bones (+ a little gravity).
     Returns local-space (V, F, UV, C, N) to merge into ob."""
     me = ob.data
@@ -1578,7 +1578,7 @@ def fur_cards(ob, bones, n, len_fn, seed, lift=(0.18, 0.5), wk=0.62, droop=0.35,
     tri = tri.reshape(-1, 3)
     tmi = np.empty(len(me.loop_triangles), np.int64)
     me.loop_triangles.foreach_get("material_index", tmi)
-    tri = tri[tmi == me.materials.find(M["fur"].name)]
+    tri = tri[tmi == me.materials.find((base or M["fur"]).name)]
     W, Nv = world_verts(ob), world_normals(ob)
     ca = me.color_attributes["Col"]
     col = np.empty(len(ca.data) * 4, np.float32)
@@ -2096,6 +2096,850 @@ def dog_colours(body, head, tail, ears, bones):
         set_cols(ob, np.clip(c, 0, 1))
 
 
+# =========================================================================== SANTA (finale: knocks on the window, waves)
+# Separate file: blender -b --factory-startup -P tree/build_props.py -- --only santa  ->  site/public/models/santa.glb
+# Blender: faces -Y (glTF +Z), origin = ground between the boots. Rest pose: arms hanging.
+#   Santa                 root (walk / turn)
+#     Santa_LegL/R        origin = hip (swing about local X to walk)
+#     Santa_Body          origin = hips (lean about local X)
+#       Santa_Head        origin = neck (nod about X, tilt about Z, turn about Y)
+#       Santa_ArmR/L      origin = shoulder
+#         Santa_ForearmR/L  origin = elbow (glove + fur cuff ride along)
+# Cloth: Poly Haven CC0 scans (velour_velvet, polar_fleece, fabric_leather_02; fetched once into dist/polyhaven/).
+# Hair: thin multi-segment strand ribbons combed over sculpted SDF volumes (beard, moustache, brows, hair),
+# gathered into locks that wave together; trims get short plush strands.
+def unit(v):
+    v = np.asarray(v, np.float64)
+    return v / np.linalg.norm(v)
+
+
+def nrm(a):
+    return a / np.maximum(np.linalg.norm(a, axis=-1, keepdims=True), 1e-9)
+
+
+def torus(c, U, R, r):
+    c, U = np.asarray(c, np.float64), unit(U)
+
+    def f(X, Y, Z):
+        qx, qy, qz = X - c[0], Y - c[1], Z - c[2]
+        h = qx * U[0] + qy * U[1] + qz * U[2]
+        rad = np.sqrt(np.maximum(qx * qx + qy * qy + qz * qz - h * h, 0))
+        return np.sqrt((rad - R) ** 2 + h * h) - r
+    m = R + r + 0.01
+    return Fn(f, c - m, c + m)
+
+
+def box_uv(ob, s):
+    me = ob.data
+    W = world_verts(ob)
+    lv = np.empty(len(me.loops), np.int64); me.loops.foreach_get("vertex_index", lv)
+    lt = np.empty(len(me.polygons), np.int64); me.polygons.foreach_get("loop_total", lt)
+    fn = np.empty(len(me.polygons) * 3); me.polygons.foreach_get("normal", fn)
+    ax = np.repeat(np.abs(fn.reshape(-1, 3)).argmax(1), lt)
+    P = W[lv]
+    u = np.where(ax == 0, P[:, 1], P[:, 0])
+    v = np.where(ax == 2, P[:, 1], P[:, 2])
+    uvl = me.uv_layers.get("UVMap") or me.uv_layers.new(name="UVMap")
+    uvl.data.foreach_set("uv", (np.stack([u, v], 1) / s).astype(np.float32).ravel())
+
+
+def fluff(V, F, amp, freq, seed):
+    V = V + vnormals(V, F) * (amp * fbm(V * freq, 3, seed))[:, None]
+    return taubin(V, F, 1, 0.3, -0.31)
+
+
+def ph_tex(asset, kind, name, fn=None, noncolor=False, N=512):
+    """A Poly Haven CC0 texture (1k jpg, downloaded once to dist/polyhaven/), box-filtered to N px and
+    optionally re-graded by fn(linear rgb) -> linear rgb, saved as a props texture."""
+    p = os.path.join(ROOT, "dist", "polyhaven", asset, f"{asset}_{kind}_1k.jpg")
+    if not os.path.exists(p):
+        import urllib.request
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        urllib.request.urlretrieve(f"https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/{asset}/{asset}_{kind}_1k.jpg", p)
+    img = bpy.data.images.load(p)
+    img.scale(N, N)
+    a = np.array(img.pixels[:], np.float32).reshape(N, N, 4)[::-1, :, :3]
+    bpy.data.images.remove(img)
+    if noncolor:
+        return save(name, a, True)
+    lin = np.where(a <= 0.04045, a / 12.92, ((a + 0.055) / 1.055) ** 2.4)
+    return save(name, fn(lin) if fn else lin)
+
+
+def regrade(target, contrast=1.0):
+    """Keep the scan's light/dark variation, move its mean colour to `target` (linear)."""
+    def f(lin):
+        L = lin.mean(-1, keepdims=True)
+        m = L.mean()
+        return np.clip(np.asarray(target) * (1 + contrast * (L / m - 1)), 0, 1)
+    return f
+
+
+def tex_strands(N=512, cols=4):
+    """Hair-ribbon atlas: `cols` variants side by side, each a few fine tapering strands; root at v=0, tips at
+    v=1. RGB = strand shade (rounded across each strand, darker at the root); A = coverage."""
+    g = np.random.default_rng(73)
+    A = np.zeros((N, N), np.float32)
+    L = np.zeros((N, N), np.float32)
+    cw = N // cols
+    yy, xx = np.mgrid[0:N, 0:N].astype(np.float32)
+    v = 1 - yy / (N - 1)           # 0 root .. 1 tip
+    for k in range(cols):          # columns get lighter left to right: strands() picks darker ones for inner layers
+        ns = 2 + (k % 2)
+        for s in range(ns + 1):
+            thin = s == ns                    # one wisp per variant
+            x0 = k * cw + cw * (0.5 + s) / (ns + 0.6) + g.uniform(-3, 3)
+            ln = g.uniform(0.82, 1.0) if not thin else g.uniform(0.55, 0.9)
+            w0 = (cw / (ns + 0.6)) * (0.26 if thin else g.uniform(0.40, 0.50))
+            ph, amp = g.uniform(0, 6.3), g.uniform(1.0, 3.0)
+            cx = x0 + amp * np.sin(v * g.uniform(4, 8) + ph) + (k * cw + cw / 2 - x0) * 0.25 * v ** 2
+            r = w0 * np.clip(1 - (v / ln) ** 1.6, 0, 1) + 0.35 * (v < ln)
+            dx = np.abs(xx - cx)
+            inside = (dx < r + 1) & (xx >= k * cw) & (xx < (k + 1) * cw)
+            a = np.clip(r + 0.5 - dx, 0, 1) * inside
+            lum = (0.74 + 0.10 * k + 0.12 * g.random()) * (0.62 + 0.38 * np.clip(v / 0.35, 0, 1)) * \
+                (0.78 + 0.22 * np.sqrt(np.clip(1 - (dx / np.maximum(r, 0.5)) ** 2, 0, 1)))
+            m = a > A
+            L[m] = lum[m]
+            A = np.maximum(A, a)
+    L = np.where(A > 0, L, blur(L, 2) * 1.1)
+    return save("santa_strands", np.repeat(np.clip(L, 0, 1)[..., None], 3, -1), alpha=np.clip(A * 1.2, 0, 1))
+
+
+def tex_pile(k, n=3, N=512):
+    """Shell-fur layer k of n (fleece pile): fibre tips as soft dots, fewer and finer toward the outer shell."""
+    g = np.random.default_rng(80 + k)
+    cnt, rad = int(9000 * (1 - 0.55 * k / n)), 2.6 * (1 - 0.35 * k / n)
+    img = np.zeros((N, N), np.float32)
+    P = (g.random((cnt, 2)) * N).astype(int)
+    img[P[:, 1], P[:, 0]] = 1
+    A = np.clip(blur(img, max(1, int(rad))) * rad * rad * 2.2, 0, 1)
+    return save(f"santa_pile{k}", np.ones((N, N, 3)) * 0.95, alpha=A)
+
+
+def tex_eye(N=256):
+    """Eyeball, azimuthal around the gaze: uv radius 1 = 1.2 rad from the gaze. Blue-grey iris with radial
+    fibres, dark limbal ring, pupil; sclera warming to pink at the corners."""
+    yy, xx = (np.mgrid[0:N, 0:N] + 0.5) / N * 2 - 1
+    r, a = np.sqrt(xx * xx + yy * yy), np.arctan2(yy, xx)
+    fib = fft_noise(N, N, 0.7, 1, 1, 95)
+    R = 0.56 / 1.2
+    sclera = lerp3((0.78, 0.74, 0.70), (0.70, 0.42, 0.38), np.clip((r - 0.55) / 0.45, 0, 1) ** 2)
+    t = np.clip(r / R, 0, 1)
+    strand = 0.5 + 0.5 * np.sin(a * 70 + fib * 9)
+    iris = lerp3((0.30, 0.38, 0.40), (0.07, 0.16, 0.28), np.clip((t - 0.35) / 0.5, 0, 1))
+    iris = iris * (0.75 + 0.35 * strand)[..., None]
+    iris = iris * (1 - 0.75 * np.clip((t - 0.82) / 0.18, 0, 1))[..., None]        # limbal ring
+    col = np.where((r < R)[..., None], iris, sclera)
+    col = np.where((r < 0.36 * R)[..., None], np.array([0.004, 0.004, 0.005]), col)
+    return save("santa_eye", col)
+
+
+def tex_rib(N=256):
+    """Glove knit: fine vertical ribs."""
+    yy, xx = np.mgrid[0:N, 0:N] / N
+    h = 0.5 + 0.5 * np.sin(xx * 2 * math.pi * 24 + fft_noise(N, N, 1.2, 1, 1, 97) * 2)
+    return nmap("santa_rib_normal", h * 0.7 + 0.3 * fft_noise(N, N, 0.6, 1, 1, 98), 2.0, 1)
+
+
+class Field:
+    """Trilinear sampler over a sculpt Grid: distance and normalised gradient."""
+
+    def __init__(self, G):
+        self.lo, self.h, self.d = G.lo.astype(np.float64), G.h, G.d
+        self.n = np.array(G.d.shape)
+        self.g = np.stack(np.gradient(G.d, G.h), -1).astype(np.float32)
+
+    def _s(self, A, P):
+        f = (P - self.lo) / self.h
+        i = np.clip(np.floor(f).astype(np.int64), 0, self.n - 2)
+        t = np.clip(f - i, 0, 1)
+        out = 0
+        for dx in (0, 1):
+            for dy in (0, 1):
+                for dz in (0, 1):
+                    w = (t[:, 0] if dx else 1 - t[:, 0]) * (t[:, 1] if dy else 1 - t[:, 1]) * (t[:, 2] if dz else 1 - t[:, 2])
+                    v = A[i[:, 0] + dx, i[:, 1] + dy, i[:, 2] + dz]
+                    out = out + (w[:, None] * v if v.ndim == 2 else w * v)
+        return out
+
+    def dist(self, P):
+        return self._s(self.d, P)
+
+    def normal(self, P):
+        return nrm(self._s(self.g, P))
+
+
+def surf_samples(V, F, n, g, mask=None):
+    """Area-weighted random points on a quad mesh (optionally only where mask(centres) is true): P, N."""
+    a, b, c, d = (V[F[:, i]] for i in range(4))
+    area = 0.5 * (np.linalg.norm(np.cross(b - a, c - a), axis=1) + np.linalg.norm(np.cross(c - a, d - a), axis=1))
+    if mask is not None:
+        area = area * mask((a + b + c + d) / 4)
+    pick = g.choice(len(F), n, p=area / area.sum())
+    u, w = g.random(n)[:, None], g.random(n)[:, None]
+    q = F[pick]
+    P = (V[q[:, 0]] * (1 - u) + V[q[:, 1]] * u) * (1 - w) + (V[q[:, 3]] * (1 - u) + V[q[:, 2]] * u) * w
+    Nv = vnormals(V, F)
+    N = nrm((Nv[q[:, 0]] * (1 - u) + Nv[q[:, 1]] * u) * (1 - w) + (Nv[q[:, 3]] * (1 - u) + Nv[q[:, 2]] * u) * w)
+    return P, N
+
+
+def strands(fld, P0, N0, D0, L, g, seg=8, lift=(0.0006, 0.006), width=0.0024, clump=12, gather=0.7,
+            wave=(0.003, 1.5), gravity=0.5, hug=0.8, free_below=-0.4):
+    """Hair ribbons rooted at P0 (normals N0), combed along D0, each lying at its own height `lift` over the
+    field's surface (hug = how strongly it is held there; where the surface turns under, it hangs free).
+    Every `clump`-th strand leads a lock: the rest gather to it toward the tip and wave with it.
+    Returns world-space (V, F, UV, N) quads, normals taken from the volume so the hair shades softly; inner
+    layers use the darker atlas columns (no vertex colours: keeps the file small)."""
+    n = len(P0)
+    off = g.uniform(*lift, n)
+    st = (L / seg)[:, None]
+    P = np.zeros((n, seg + 1, 3))
+    P[:, 0] = P0 - N0 * 0.0008
+    d = nrm(nrm(D0) + N0 * 0.5)
+    down = np.array([0, 0, -1.0])
+    for i in range(1, seg + 1):
+        nn = fld.normal(P[:, i - 1]) if fld else N0
+        d = nrm(d + down * gravity * 0.3)
+        tang = nrm(d - nn * np.einsum('ij,ij->i', d, nn)[:, None])
+        d = nrm(d * (1 - 0.6 * hug) + tang * 0.6 * hug)
+        p = P[:, i - 1] + d * st
+        if fld:
+            dd = fld.dist(p) - off
+            nn = fld.normal(p)
+            k = np.where(dd < 0, 1.0, np.where(nn[:, 2] < free_below, 0.0, hug))
+            p = p - nn * (dd * k)[:, None]
+            d = nrm(p - P[:, i - 1])
+        P[:, i] = p
+    t = np.linspace(0, 1, seg + 1)[None, :, None]
+    # locks: nearest guide root, gather toward its path, share its wave
+    gi = np.arange(0, n, clump)
+    owner = gi[np.argmin(((P0[:, None, :] - P0[None, gi, :]) ** 2).sum(-1), 1)]
+    P = P + gather * t ** 0.8 * (P[owner] - P)
+    T = np.gradient(P, axis=1)
+    side = nrm(np.cross(T, N0[:, None, :]))
+    ph, fq, am = g.uniform(0, 6.3, n)[owner], g.uniform(0.6, 1.4, n)[owner] * wave[1], g.uniform(0.5, 1.0, n)[owner] * wave[0]
+    w = np.sin(2 * math.pi * fq[:, None] * t[..., 0] + ph[:, None]) * am[:, None] * t[..., 0] ** 0.7
+    P = P + side * w[..., None] + side * (g.normal(0, 0.15, n)[:, None] * wave[0] * t[..., 0])[..., None]
+    if fld:   # never inside the volume
+        flat = P.reshape(-1, 3)
+        dd = fld.dist(flat) - 0.0004
+        flat = flat - fld.normal(flat) * np.minimum(dd, 0)[:, None]
+        P = flat.reshape(P.shape)
+    T = nrm(np.gradient(P, axis=1))
+    VN = fld.normal(P.reshape(-1, 3)).reshape(P.shape) if fld else np.repeat(N0[:, None], seg + 1, 1)
+    VN = nrm(np.where(np.linalg.norm(VN, axis=-1, keepdims=True) > 0.5, VN, N0[:, None]))
+    side = nrm(np.cross(T, VN))
+    ro = g.uniform(-0.5, 0.5, n)[:, None, None]
+    side = nrm(side * np.cos(ro) + VN * np.sin(ro))
+    wd = width * g.uniform(0.75, 1.25, n)[:, None] * (1 - 0.6 * t[..., 0] ** 2)
+    A = P - side * wd[..., None] / 2
+    B = P + side * wd[..., None] / 2
+    V = np.stack([A, B], 2).reshape(-1, 3)                       # strand s, point i, edge e -> (s*(seg+1)+i)*2+e
+    base = (np.arange(n)[:, None] * (seg + 1) + np.arange(seg)[None, :]) * 2
+    F = np.stack([base, base + 1, base + 3, base + 2], -1).reshape(-1, 4)
+    depth = (off - lift[0]) / max(lift[1] - lift[0], 1e-9)
+    k = np.clip((depth * 4 + g.uniform(-0.6, 0.6, n)).astype(int), 0, 3)
+    u = np.stack([k / 4 + 0.006, (k + 1) / 4 - 0.006], 1)
+    UV = np.stack([np.broadcast_to(u[:, None, :], (n, seg + 1, 2)), np.broadcast_to(t, (n, seg + 1, 2))], -1).reshape(-1, 2)
+    NN = nrm(VN + 0.15 * T * g.uniform(-1, 1, n)[:, None, None]).repeat(2, 1).reshape(-1, 3)
+    return V, F, UV, NN
+
+
+def ribbon_ob(name, R, material, owner):
+    """A mesh object straight from strands() arrays (positions relative to owner's pivot), custom normals."""
+    V, F, UV, N = R
+    pv = np.array(owner.matrix_world.translation)
+    me = bpy.data.meshes.new(name)
+    me.vertices.add(len(V)); me.vertices.foreach_set("co", (V - pv).astype(np.float32).ravel())
+    me.loops.add(F.size); me.loops.foreach_set("vertex_index", F.ravel().astype(np.int32))
+    me.polygons.add(len(F)); me.polygons.foreach_set("loop_start", np.arange(0, F.size, 4, dtype=np.int32))
+    me.update(calc_edges=True)
+    me.uv_layers.new(name="UVMap").data.foreach_set("uv", UV[F.ravel()].astype(np.float32).ravel())
+    me.polygons.foreach_set("use_smooth", np.ones(len(F), bool))
+    me.normals_split_custom_set_from_vertices([tuple(x) for x in N])
+    me.materials.append(material)
+    return add(name, me, None, owner)
+
+
+def folds(V, N, a, b, lam, amp, zig=1.8, seed=0):
+    """Ring folds round the axis a->b (sleeves, trousers): a crest every `lam` m that zigzags round the limb;
+    amp(s) with s = 0..1 along the axis. Valleys sharp, crests round."""
+    a, b = np.asarray(a, np.float64), np.asarray(b, np.float64)
+    u = unit(b - a)
+    e1 = unit(np.cross(u, [0.3, 0.2, 0.9]))
+    e2 = np.cross(u, e1)
+    q = V - a
+    s = q @ u
+    ang = np.arctan2(q @ e2, q @ e1)
+    ph = math.pi * s / lam * (1 + 0.25 * fbm(np.stack([s * 9, s * 9, s * 9], 1), 1, seed + 1)) + zig * np.sin(2 * ang + seed) \
+        + 1.6 * fbm(V * 14, 2, seed)
+    depth = 0.55 + 0.45 * np.clip(fbm(V * 9, 2, seed + 2) + 0.4 * np.cos(ang - seed), -1, 1)
+    return V + N * (amp(s / np.linalg.norm(b - a)) * depth * (np.abs(np.sin(ph)) - 0.64))[:, None]
+
+
+def build_santa():
+    log("santa")
+    RED = (0.30, 0.009, 0.016)
+    VEL_A = ph_tex("velour_velvet", "diff", "santa_velvet_albedo", regrade(RED, 0.9))
+    VEL_N = ph_tex("velour_velvet", "nor_gl", "santa_velvet_normal", noncolor=True)
+    VEL_R = ph_tex("velour_velvet", "rough", "santa_velvet_rough", noncolor=True)
+    FLE_A = ph_tex("polar_fleece", "diff", "santa_fleece_albedo", regrade((0.88, 0.91, 0.96), 0.8))
+    FLE_N = ph_tex("polar_fleece", "nor_gl", "santa_fleece_normal", noncolor=True)
+    LEA_A = ph_tex("fabric_leather_02", "diff", "santa_leather_albedo", regrade((0.009, 0.008, 0.008), 1.5))
+    LEA_N = ph_tex("fabric_leather_02", "nor_gl", "santa_leather_normal", noncolor=True)
+    LEA_R = ph_tex("fabric_leather_02", "rough", "santa_leather_rough", noncolor=True)
+    STR_A, EYE_A, RIB_N = tex_strands(), tex_eye(), tex_rib()
+    S = dict(
+        velvet=mat("Santa_Velvet", VEL_A, VEL_N, 0.8, rough_tex=VEL_R, sheen=1.0, sheen_tint=(1.0, 0.36, 0.36)),
+        fur=mat("Santa_Fur", FLE_A, FLE_N, 1.0, rough=0.95, sheen=0.4),
+        hair=mat("Santa_Hair", None, FUR_N, 0.6, rough=0.62, sheen=0.35),
+        strands=mat("Santa_HairStrands", STR_A, None, rough=0.5, sheen=0.35, spec=0.5, vcol=False, color=(0.88, 0.92, 1.0)),
+        skin=mat("Santa_Skin", None, None, rough=0.5, sheen=0.25, sheen_tint=(1.0, 0.70, 0.60), spec=0.4),
+        eye=mat("Santa_Eye", EYE_A, None, rough=0.04, spec=1.0, vcol=False),
+        leather=mat("Santa_Leather", LEA_A, LEA_N, 0.8, rough_tex=LEA_R, spec=0.6),
+        gold=mat("Santa_Gold", None, None, rough=0.22),
+        glove=mat("Santa_Glove", None, RIB_N, 0.5, rough=0.88, sheen=0.35),
+    )
+    S["gold"].node_tree.nodes["Principled BSDF"].inputs["Metallic"].default_value = 1.0
+    nt = S["strands"].node_tree
+    tx = next(n for n in nt.nodes if n.type == 'TEX_IMAGE')
+    rd = nt.nodes.new("ShaderNodeMath"); rd.operation = 'ROUND'
+    nt.links.new(tx.outputs["Alpha"], rd.inputs[0])
+    nt.links.new(rd.outputs[0], nt.nodes["Principled BSDF"].inputs["Alpha"])
+    S["strands"].use_backface_culling = False
+
+    WHITE, SKIN, ROSY = (1, 1, 1), np.array([0.78, 0.45, 0.34]), np.array([0.80, 0.22, 0.18])
+    HAIR, GOLDC, GLOVE = (0.56, 0.59, 0.64), (0.95, 0.68, 0.32), (0.86, 0.85, 0.81)
+    g = np.random.default_rng(SEED)
+    root = add("Santa", None)
+    root.empty_display_size = 0.4
+    nodes = {}
+
+    def node(name, pivot, parent):
+        ob = add(name, None, Matrix.Translation(Vector(pivot) - (parent.matrix_world.translation if parent else Vector())), parent or root)
+        bpy.context.view_layer.update()
+        nodes[name] = ob
+        return ob
+
+    def piece(name, V, F, m, owner, col, uv=0.25, target=None):
+        pv = np.array(owner.matrix_world.translation)
+        ob = raw_object(name, V - pv, F, m, owner)
+        if target:
+            decimate_ob(ob, target)
+        ob.data.polygons.foreach_set("use_smooth", [True] * len(ob.data.polygons))
+        set_cols(ob, np.tile(np.asarray(col, np.float64), (len(ob.data.vertices), 1)))
+        if uv:
+            box_uv(ob, uv)
+        return ob
+
+    def grid_mesh(G, smooth=3):
+        V, F = sdf_mesh(G)
+        return taubin(V, F, smooth), F
+
+    parts = {}      # node name -> mesh pieces (joined at the end)
+    hair = {}       # node name -> strand ribbons (added after the AO bake)
+    flat = Fn(lambda X, Y, Z: -Z, (-1, -1, -1), (1, 1, 1))
+
+    # ---------------- legs (trousers + boots), one node each so they can swing
+    for sd, nm in ((-1, "Santa_LegR"), (1, "Santa_LegL")):
+        x = 0.118 * sd
+        nd = node(nm, (x, 0.0, 0.86), None)
+        tr = [(Cone((x, 0.0, 0.90), (x * 1.04, -0.01, 0.34), 0.104, 0.072), 0.0, "union")]
+        V, F = sculpt(nm + "_tr", tr, (x - 0.14, -0.15, 0.25), (x + 0.14, 0.15, 0.96), 0.005, 3)
+        V = folds(V, vnormals(V, F), (x * 1.04, -0.01, 0.34), (x, 0, 0.90), 0.045,
+                  lambda s: 0.009 * np.clip(1 - s / 0.45, 0, 1) ** 1.5 + 0.002, seed=3 + sd)
+        a = piece(nm + "_Trousers", V, F, S["velvet"], nd, WHITE, uv=0.22, target=2600)
+        bt = [(Cone((x * 1.04, -0.005, 0.40), (x * 1.04, 0.0, 0.10), 0.088, 0.084), 0.0, "union"),
+              (Ell((x * 1.04, -0.075, 0.068), (0.082, 0.150, 0.068)), 0.045, "union"),
+              (torus((x * 1.04, -0.005, 0.395), (0, 0, 1), 0.090, 0.016), 0.008, "union"),
+              (flat, 0.004, "inter")]
+        V, F = sculpt(nm + "_bt", bt, (x - 0.13, -0.26, -0.01), (x + 0.13, 0.12, 0.43), 0.004, 3)
+        V = folds(V, vnormals(V, F), (x, 0, 0.12), (x, 0, 0.40), 0.03, lambda s: 0.004 * np.clip((s - 0.25) / 0.4, 0, 1), seed=9)
+        b = piece(nm + "_Boot", V, F, S["leather"], nd, WHITE, uv=0.18, target=2600)
+        parts[nm] = [a, b]
+
+    # ---------------- torso: velvet coat (folds: flutes below the belt, blousing above it), belt, fur trims
+    body = node("Santa_Body", (0.0, 0.0, 0.90), None)
+    TORSO = [(Ell((0, -0.07, 1.04), (0.33, 0.34, 0.33)), 0.0, "union"),                 # big round belly (pear)
+             (Ell((0, 0.0, 1.30), (0.20, 0.18, 0.17)), 0.14, "union"),
+             (Cone((-0.12, 0.01, 1.37), (0.12, 0.01, 1.37), 0.075), 0.14, "union"),            # narrow sloped shoulders
+             (Cone((0, 0.0, 0.92), (0, 0.01, 0.62), 0.25, 0.29), 0.10, "union"),               # skirt tucks under the belly
+             (Cone((0, 0.0, 1.40), (0, -0.01, 1.54), 0.072, 0.064), 0.04, "union"),
+             (Fn(lambda X, Y, Z: 0.60 - Z, (-1, -1, -1), (1, 1, 3)), 0.01, "inter")]
+    G = Grid((-0.38, -0.41, 0.57), (0.38, 0.34, 1.60), 0.005).apply(TORSO)
+    d0 = G.d.copy()
+    _, X, Y, Z = G.full()
+    V, F = grid_mesh(G)
+    Nn = vnormals(V, F)
+    ang = np.arctan2(V[:, 1] + 0.01, V[:, 0])
+    z = V[:, 2]
+    skirt = np.clip((0.93 - z) / 0.22, 0, 1)
+    blouse = np.exp(-np.clip(z - 0.99, 0, None) / 0.07) * (z > 0.99)
+    belly = np.exp(-((z - 1.12) / 0.12) ** 2) * (V[:, 1] < -0.1)
+    disp = 0.018 * skirt * (np.abs(np.sin(8 * ang + 1.6 * fbm(V * 9, 2, 81))) - 0.64)                # flutes
+    disp += 0.010 * blouse * (np.abs(np.sin(11 * ang + 1.4 * fbm(V * 12, 2, 82))) - 0.64)               # blousing
+    disp += 0.004 * blouse * (np.abs(np.sin(math.pi * (z - 0.99) / 0.03 + 2 * fbm(V * 14, 2, 83))) - 0.64)
+    tens = np.abs(np.sin(math.pi * ((V[:, 2] - 0.97) * 0.6 - np.abs(V[:, 0]) * 1.0) / 0.05 + fbm(V * 10, 2, 84)))
+    disp += 0.004 * belly * (tens - 0.64)                                                              # strain at the buttons
+    V = taubin(V + Nn * disp[:, None], F, 1, 0.3, -0.31)
+    coat = piece("Santa_Coat", V, F, S["velvet"], body, WHITE, uv=0.22, target=12000)
+    G.d = np.maximum(d0 - 0.013, np.abs(Z - 0.97) - 0.033)
+    V, F = grid_mesh(G, 2)
+    belt = piece("Santa_Belt", V, F, S["leather"], body, WHITE, uv=0.18, target=1600)
+    ys = np.linspace(-0.5, 0, 500)
+    yf = ys[np.argmax(field_at(TORSO, np.stack([np.zeros(500), ys, np.full(500, 0.97)], 1)) < 0)]
+    bc = (0, yf - 0.019, 0.97)
+    bk = [(RBox(bc, (0.056, 0.008, 0.044), 0.006), 0.0, "union"), (RBox(bc, (0.034, 0.03, 0.023), 0.004), 0.003, "sub"),
+          (Cone((bc[0] - 0.03, bc[1] - 0.006, bc[2]), (bc[0] + 0.012, bc[1] - 0.006, bc[2]), 0.004), 0.0, "union")]
+    V, F = sculpt("buckle", bk, np.array(bc) - 0.08, np.array(bc) + 0.08, 0.0015, 1)
+    buckle = piece("Santa_Buckle", V, F, S["gold"], body, GOLDC, uv=0, target=800)
+    belt_band = np.abs(Z - 0.97) - 0.040
+    trims = [np.maximum.reduce([d0 - 0.026, np.abs(X) - 0.052, Y + 0.06, Z - 1.43, -belt_band]),   # placket
+             np.maximum(d0 - 0.028, Z - 0.685),                                                    # hem
+             np.maximum.reduce([d0 - 0.03, np.abs(Z - 1.46) - 0.034, np.sqrt(X * X + Y * Y) - 0.15])]  # collar
+    G.d = np.minimum.reduce(trims)
+    V, F = grid_mesh(G, 2)
+    V = fluff(V, F, 0.006, 55, 31)
+    trim = piece("Santa_CoatFur", V, F, S["fur"], body, WHITE, uv=0.12, target=3500)
+    parts["Santa_Body"] = [coat, belt, buckle, trim]
+    del G, d0, X, Y, Z
+
+    # ---------------- arms: velvet sleeves (ring folds bunching at the elbow and the cuff), fur cuffs, gloves
+    def hand(W, d, palm_n):
+        d = unit(d)
+        n = unit(np.asarray(palm_n) - d * (np.asarray(palm_n) @ d))
+        s = unit(np.array([0, -1.0, 0]) - d * (-d[1]) - n * (-n[1]))   # thumb side = forward
+        rot = np.stack([s, d, n], 1)
+        Pc = W + d * 0.072
+        return [(Cone(W - d * 0.012, W + d * 0.03, 0.054, 0.048), 0.0, "union"),                  # cartoon mitten
+                (Ell(Pc + d * 0.018 + n * 0.006, (0.050, 0.072, 0.036), rot), 0.03, "union"),
+                (Cone(Pc + s * 0.030 + n * 0.010 - d * 0.018, Pc + s * 0.060 + n * 0.022 + d * 0.028, 0.020, 0.017), 0.018, "union"),
+                (Cone(Pc + d * 0.03 + s * 0.026 + n * 0.03, Pc + d * 0.075 + s * 0.026 + n * 0.03, 0.002), 0.003, "sub")]
+    for sd, nm in ((-1, "R"), (1, "L")):
+        Sh = np.array([0.215 * sd, 0.0, 1.31]); E = np.array([0.345 * sd, -0.05, 1.09]); Wr = np.array([0.34 * sd, -0.15, 0.89])
+        arm = node("Santa_Arm" + nm, Sh, body)
+        up = [(Ell(Sh + np.array([-0.02 * sd, 0, 0.02]), (0.085, 0.09, 0.085)), 0.0, "union"), (Cone(Sh, E, 0.085, 0.072), 0.08, "union")]
+        V, F = sculpt("arm" + nm, up, np.minimum(Sh, E) - 0.13, np.maximum(Sh, E) + 0.13, 0.004, 3)
+        V = taubin(folds(V, vnormals(V, F), Sh, E, 0.038, lambda s: 0.014 * np.clip((s - 0.4) / 0.5, 0, 1) ** 1.2 + 0.003, seed=5 + sd), F, 1, 0.3, -0.31)
+        a = piece("Santa_Arm" + nm + "_Sleeve", V, F, S["velvet"], arm, WHITE, uv=0.22, target=3000)
+        parts["Santa_Arm" + nm] = [a]
+        fa = node("Santa_Forearm" + nm, E, arm)
+        d = unit(Wr - E)
+        lo, hi = np.minimum(E, Wr) - 0.2, np.maximum(E, Wr) + 0.2
+        V, F = sculpt("fore" + nm, [(Cone(E, Wr, 0.078, 0.068), 0.0, "union")], lo, hi, 0.004, 3)
+        V = taubin(folds(V, vnormals(V, F), E, Wr, 0.032,
+                         lambda s: 0.015 * np.clip(1 - s / 0.45, 0, 1) ** 1.2 + 0.008 * np.clip((s - 0.65) / 0.35, 0, 1) + 0.003,
+                         seed=7 + sd), F, 1, 0.3, -0.31)
+        a = piece("Santa_Forearm" + nm + "_Sleeve", V, F, S["velvet"], fa, WHITE, uv=0.22, target=2600)
+        V, F = sculpt("cuff" + nm, [(torus(Wr - d * 0.004, d, 0.063, 0.028), 0.0, "union")], lo, hi, 0.003, 2)
+        V = fluff(V, F, 0.005, 60, 40 + sd)
+        b = piece("Santa_Forearm" + nm + "_Cuff", V, F, S["fur"], fa, WHITE, uv=0.12, target=1000)
+        V, F = sculpt("glove" + nm, hand(Wr, d, (-sd, 0, 0)), lo, hi, 0.0025, 3)
+        c = piece("Santa_Forearm" + nm + "_Glove", V, F, S["glove"], fa, GLOVE, uv=0.05, target=3000)
+        parts["Santa_Forearm" + nm] = [a, b, c]
+
+    # ---------------- head: face, eyes, spectacles, beard / moustache / brows / hair volumes + strands, hat
+    head = node("Santa_Head", (0.0, -0.015, 1.52), body)
+    Hc = (0, -0.025, 1.645)
+    RE = 0.0158
+    EC = [np.array((x * 0.036, -0.1125, 1.659)) for x in (-1, 1)]
+
+    def lid(c, sx):
+        """Eyelids: a shell round the eyeball, open in a smiling almond (upper lid low and heavy, lower lid
+        pushed up into a crescent by the cheeks)."""
+        c = np.asarray(c, np.float64)
+
+        def f(X, Y, Z):
+            qx, qy, qz = X - c[0], Y - c[1], Z - c[2]
+            r = np.sqrt(qx * qx + qy * qy + qz * qz) + 1e-9
+            a, b, fw = qx * sx / r, qz / r, -qy / r
+            up = 0.27 - 1.0 * (a + 0.06) ** 2
+            lo = -0.17 + 0.22 * a - 0.8 * a ** 2 + 0.25 * np.clip(a - 0.2, 0, None)
+            opening = np.maximum.reduce([b - up, lo - b, -fw]) * RE
+            shell = np.abs(r - (RE + 0.0017)) - 0.0013
+            return np.maximum(shell, -opening)
+        return Fn(f, c - 0.03, c + 0.03)
+    FACE = [(Ell(Hc, (0.100, 0.108, 0.122)), 0.0, "union"),
+            (Ell((0, -0.06, 1.582), (0.084, 0.076, 0.062)), 0.04, "union")]
+    for x in (-1, 1):
+        FACE += [(Ell((x * 0.052, -0.106, 1.618), (0.037, 0.032, 0.030)), 0.020, "union"),            # apple cheeks
+                 (Ell((x * 0.070, -0.083, 1.640), (0.030, 0.034, 0.034)), 0.020, "union"),            # cheekbones
+                 (Ell((x * 0.100, -0.015, 1.635), (0.016, 0.028, 0.038)), 0.010, "union"),            # ears
+                 (Ell(EC[(x + 1) // 2], (RE + 0.0009,) * 3), 0.003, "sub"),                            # sockets
+                 (Cone((x * 0.024, -0.124, 1.637), (x * 0.052, -0.116, 1.639), 0.0045), 0.005, "union"),  # under-eye bag
+                 (Cone((x * 0.058, -0.103, 1.664), (x * 0.071, -0.093, 1.672), 0.0012), 0.003, "sub"),    # crow's feet
+                 (Cone((x * 0.058, -0.104, 1.655), (x * 0.072, -0.094, 1.652), 0.0012), 0.003, "sub"),
+                 (Ell((x * 0.016, -0.141, 1.619), (0.011, 0.010, 0.009)), 0.006, "union"),             # alae
+                 (Ell((x * 0.009, -0.151, 1.6125), (0.0045, 0.005, 0.003)), 0.002, "sub")]             # nostrils
+    FACE += [(Cone((-0.050, -0.121, 1.685), (0.050, -0.121, 1.685), 0.012), 0.016, "union"),             # brow ridge
+             (Cone((0, -0.127, 1.678), (0, -0.142, 1.637), 0.0095, 0.012), 0.010, "union"),            # nose bridge
+             (Ell((0, -0.153, 1.622), (0.027, 0.025, 0.024)), 0.012, "union"),                         # round button nose
+             (Ell((0, -0.141, 1.566), (0.019, 0.012, 0.0085)), 0.008, "union"),                        # lower lip
+             (Cone((-0.03, -0.112, 1.705), (0.03, -0.112, 1.705), 0.0011), 0.003, "sub")]              # forehead line
+    lo, hi = np.array(Hc) - 0.16, np.array(Hc) + 0.16
+    GF = Grid(lo, hi, 0.0016).apply(FACE)
+    face_fld = Field(GF)
+    V, F = grid_mesh(GF, 3)
+    del GF
+    face = piece("Santa_Face", V, F, S["skin"], head, SKIN, uv=0, target=9000)
+    # eyelids: too thin for the face grid, sculpted finely on their own (their backs hide inside the face)
+    V, F = sculpt("lids", [(lid(EC[0], -1), 0.0, "union"), (lid(EC[1], 1), 0.0, "union")], (-0.066, -0.146, 1.628), (0.066, -0.09, 1.692), 0.0006, 2)
+    lids = piece("Santa_Lids", V, F, S["skin"], head, SKIN, uv=0, target=5000)
+    lids_col = SKIN + (ROSY - SKIN) * 0.12
+    W = world_verts(face)
+    rosy = np.zeros(len(W))
+    for c, r in (((0.05, -0.11, 1.62), 0.04), ((-0.05, -0.11, 1.62), 0.04), ((0, -0.153, 1.624), 0.028), ((0, -0.141, 1.566), 0.02)):
+        rosy = np.maximum(rosy, np.clip(1 - np.linalg.norm(W - np.array(c), axis=1) / r, 0, 1) ** 1.2)
+    set_cols(face, (SKIN + (ROSY - SKIN) * (0.8 * rosy)[:, None]) * (0.93 + 0.1 * fbm(W * 110, 2, 86))[:, None])
+
+    # eyeballs: UV spheres with the pole on the gaze; iris texture mapped azimuthally round it
+    eyes = []
+    for c in EC:
+        gz = unit(np.array([-c[0] * 0.6, -1.0, -0.06]))           # looking at the visitor, a touch down
+        e1 = unit(np.cross(gz, [0, 0, 1.0])); e2 = np.cross(e1, gz)
+        nu, nv = 32, 20
+        th = np.linspace(0, math.pi, nv + 1)[:, None]; phi = np.linspace(0, 2 * math.pi, nu + 1)[None, :]
+        dirs = (np.cos(th)[..., None] * gz + np.sin(th)[..., None] * (np.cos(phi)[..., None] * e1 + np.sin(phi)[..., None] * e2)).reshape(-1, 3)
+        Vs = c + dirs * RE
+        ii, jj = np.meshgrid(np.arange(nv), np.arange(nu), indexing='ij')
+        q = (ii * (nu + 1) + jj).ravel()
+        Fq = np.stack([q, q + 1, q + nu + 2, q + nu + 1], 1)
+        ob = raw_object("Santa_Eye", Vs - np.array(head.matrix_world.translation), Fq, S["eye"], head)
+        ob.data.polygons.foreach_set("use_smooth", [True] * len(ob.data.polygons))
+        lv = np.empty(len(ob.data.loops), np.int64); ob.data.loops.foreach_get("vertex_index", lv)
+        tt = np.repeat(th, nu + 1, 1).ravel()[lv]; pp = np.repeat(phi, nv + 1, 0).ravel()[lv]
+        rr = np.clip(tt / 1.2, 0, 1) * 0.5
+        ob.data.uv_layers.new(name="UVMap").data.foreach_set("uv", np.stack([0.5 + rr * np.cos(pp), 0.5 + rr * np.sin(pp)], 1).astype(np.float32).ravel())
+        set_cols(ob, np.ones((len(Vs), 3)))
+        eyes.append(ob)
+    eye = join_into(eyes[0], eyes[1:])
+    gl = [(torus((x * 0.037, -0.150, 1.651), (0, 1, 0), 0.0225, 0.0017), 0.0, "union") for x in (-1, 1)]
+    gl += [(Cone((-0.017, -0.153, 1.651), (0.017, -0.153, 1.651), 0.0015), 0.0, "union")]
+    gl += [(Cone((x * 0.059, -0.149, 1.655), (x * 0.103, -0.055, 1.656), 0.0013), 0.0, "union") for x in (-1, 1)]
+    V, F = sculpt("specs", gl, (-0.115, -0.165, 1.62), (0.115, -0.04, 1.68), 0.0008, 1)
+    specs = piece("Santa_Specs", V, F, S["gold"], head, GOLDC, uv=0, target=1600)
+
+    # beard + head hair: one volume (the strands comb over it); moustache and brows: their own
+    BEARD = [(Ell((0, -0.108, 1.49), (0.118, 0.08, 0.13)), 0.0, "union"),                                  # lobed, full
+             (Ell((0, -0.140, 1.52), (0.075, 0.05, 0.06)), 0.04, "union"),
+             (Ell((0, -0.142, 1.37), (0.055, 0.05, 0.07)), 0.05, "union"),
+             (Ell((-0.055, -0.13, 1.43), (0.062, 0.056, 0.08)), 0.04, "union"),
+             (Ell((0.058, -0.128, 1.44), (0.06, 0.055, 0.075)), 0.04, "union"),
+             (Ell((0, 0.02, 1.62), (0.113, 0.10, 0.09)), 0.04, "union"),
+             (Ell((0, 0.045, 1.53), (0.10, 0.07, 0.07)), 0.05, "union")]                                 # back + nape
+    for x in (-1, 1):
+        BEARD += [(Ell((x * 0.078, -0.09, 1.565), (0.055, 0.06, 0.07)), 0.04, "union"),
+                  (Cone((x * 0.099, -0.02, 1.69), (x * 0.108, -0.07, 1.56), 0.024, 0.034), 0.03, "union")]  # sideburns
+    BEARD += [(Fn(lambda X, Y, Z: np.where(Y < 0.0, Z - (1.598 + 0.95 * np.maximum(np.abs(X) - 0.05, 0)), Z - 1.705),
+                  (-1, -1, -1), (1, 1, 3)), 0.012, "inter"),
+              (Ell((0, -0.15, 1.565), (0.021, 0.03, 0.010)), 0.006, "sub")]                               # mouth
+    GB = Grid((-0.17, -0.25, 1.24), (0.17, 0.16, 1.74), 0.0025).apply(BEARD)
+    beard_fld = Field(GB)
+    VB, FB = grid_mesh(GB, 3)
+    del GB
+    MUST = []
+    for x in (-1, 1):
+        MUST += chain([((0, -0.158, 1.601), 0.014), ((x * 0.028, -0.162, 1.592), 0.020), ((x * 0.058, -0.152, 1.577), 0.019),
+                       ((x * 0.084, -0.132, 1.566), 0.013), ((x * 0.100, -0.112, 1.570), 0.007)], 0.008)
+    GM = Grid((-0.12, -0.19, 1.55), (0.12, -0.08, 1.63), 0.0015).apply(MUST)
+    must_fld = Field(GM)
+    VM, FM = grid_mesh(GM, 3)
+    del GM
+    BROW = []
+    for x in (-1, 1):
+        BROW += chain([((x * 0.012, -0.133, 1.684), 0.004), ((x * 0.040, -0.130, 1.691), 0.0055), ((x * 0.066, -0.115, 1.689), 0.004)], 0.003)
+    GW = Grid((-0.09, -0.155, 1.665), (0.09, -0.095, 1.712), 0.0012).apply(BROW)
+    VW, FW = grid_mesh(GW, 2)
+    del GW
+    base = []
+    for nm_, V, F, tgt in (("Santa_Beard", VB, FB, 4500), ("Santa_Moustache", VM, FM, 2000), ("Santa_Brows", VW, FW, 800)):
+        ob = piece(nm_, V, F, S["hair"], head, HAIR, uv=0, target=tgt)
+        fb = Bones().chain([((0, -0.1, 1.75), 0.3), ((0, -0.12, 1.25), 0.3)], "hair", up=(0, -1, 0))
+        fur_uvs(ob, fb, 0.05, 5)
+        base.append(ob)
+
+    tip = np.array([0, -0.15, 1.31])
+    mouth = np.array([0, -0.15, 1.565])
+    # beard: flows down to the point; sides comb down and in
+    P, N = surf_samples(VB, FB, 4400, g, lambda C: ((C[:, 1] < -0.03) & (C[:, 2] < 1.70) & (np.linalg.norm(C - mouth, axis=1) > 0.024)).astype(float)
+                        * (1 + 1.5 * np.clip((1.45 - C[:, 2]) / 0.1, 0, 1)))
+    D = nrm(nrm(tip - P) * 0.55 + np.array([0, 0, -1.0]) * 0.45)
+    L = np.clip(0.05 + (P[:, 2] - 1.30) * 0.25, 0.04, 0.13) * g.uniform(0.75, 1.2, len(P))
+    hair.setdefault("Santa_Head", []).append(
+        strands(beard_fld, P, N, D, L, g, seg=8, lift=(0.0006, 0.008), width=0.0026, clump=14, gather=0.8, wave=(0.010, 1.4), gravity=0.6))
+    # head hair: sides and back, from under the hat down to the collar
+    P, N = surf_samples(VB, FB, 1400, g, lambda C: ((C[:, 1] >= -0.03) & (C[:, 2] < 1.70)).astype(float))
+    D = nrm(np.array([0, 0, -1.0]) + np.stack([P[:, 0] * 2, (P[:, 1] - 0.0) * 1.5, np.zeros(len(P))], 1))
+    hair["Santa_Head"].append(strands(beard_fld, P, N, D, g.uniform(0.04, 0.07, len(P)), g, seg=7, lift=(0.0006, 0.006),
+                                      width=0.0026, clump=10, gather=0.6, wave=(0.004, 1.3), gravity=0.7))
+    # moustache: out from under the nose, sweeping down to the sides and curling up at the ends
+    P, N = surf_samples(VM, FM, 1000, g)
+    sx = np.where(P[:, 0] >= 0, 1.0, -1.0)
+    D = nrm(np.stack([sx, -0.25 + 0 * sx, -0.35 + 0.5 * np.clip(np.abs(P[:, 0]) - 0.06, 0, None) / 0.03], 1))
+    hair["Santa_Head"].append(strands(must_fld, P, N, D, g.uniform(0.025, 0.045, len(P)), g, seg=6, lift=(0.0005, 0.005),
+                                      width=0.0022, clump=8, gather=0.6, wave=(0.002, 1.0), gravity=0.25, hug=0.9))
+    # brows: bushy, out and up, the outer wisps drooping over the specs
+    P, N = surf_samples(VW, FW, 560, g)
+    sx = np.where(P[:, 0] >= 0, 1.0, -1.0)
+    D = nrm(np.stack([sx, -0.3 + 0 * sx, 0.35 - 0.6 * np.clip(np.abs(P[:, 0]) - 0.04, 0, None) / 0.03], 1))
+    hair["Santa_Head"].append(strands(face_fld, P, N, D, g.uniform(0.014, 0.026, len(P)), g, seg=5, lift=(0.002, 0.007),
+                                      width=0.0018, clump=6, gather=0.5, wave=(0.0012, 0.8), gravity=0.4, hug=0.5))
+
+    # hat: velvet tube flopping to his left, compression folds inside the bend; fleece brim, pompom
+    U = unit((0, math.sin(math.radians(14)), math.cos(math.radians(14))))
+    Bc = np.array((0, -0.004, 1.716))
+    path = np.array([tuple(v) for v in bezier([tuple(Bc + U * 0.01), tuple(Bc + U * 0.15), (0.02, 0.10, 1.93), (0.12, 0.16, 1.89), (0.165, 0.17, 1.78)], 24)])
+    rs = [0.106 * (1 - i / 24) ** 0.9 + 0.015 for i in range(25)]
+    HAT = [(Cone(path[i], path[i + 1], rs[i], rs[i + 1]), 0.02, "union") for i in range(24)]
+    HAT.append((Fn(lambda X, Y, Z: -((X - Bc[0]) * U[0] + (Y - Bc[1]) * U[1] + (Z - Bc[2]) * U[2]), (-1, -1, 0), (1, 1, 3)), 0.01, "inter"))
+    V, F = sculpt("hat", HAT, (-0.16, -0.15, 1.66), (0.24, 0.24, 2.0), 0.003, 3)
+    Nn = vnormals(V, F)
+    dd = ((V[:, None, :] - path[None, ::2, :]) ** 2).sum(-1)
+    s = np.argmin(dd, 1) * 2 / 24.0
+    bend = np.exp(-((s - 0.55) / 0.2) ** 2)
+    ph = math.pi * s * 0.55 / 0.028 + 1.8 * np.sin(np.arctan2(V[:, 0] - 0.05, V[:, 1] - 0.1) * 2) + 1.2 * fbm(V * 20, 2, 85)
+    V = V + Nn * (0.007 * bend * (np.abs(np.sin(ph)) - 0.64) + 0.004 * fbm(V * 30, 2, 87))[:, None]
+    V = taubin(V, F, 1, 0.3, -0.31)
+    hat = piece("Santa_Hat", V, F, S["velvet"], head, WHITE, uv=0.22, target=5000)
+    br = [(torus(Bc, U, 0.112, 0.034), 0.0, "union")]
+    V, F = sculpt("brim", br, (-0.2, -0.17, 1.62), (0.26, 0.26, 1.98), 0.003, 3)
+    V = fluff(V, F, 0.007, 45, 61)
+    brim = piece("Santa_HatFur", V, F, S["fur"], head, WHITE, uv=0.12, target=2800)
+    pc = path[-1] + np.array([0.004, 0.004, -0.03])
+    V, F = sculpt("pompom", [(Ell(pc, (0.052, 0.052, 0.050)), 0.0, "union")], pc - 0.08, pc + 0.08, 0.0025, 2)
+    V = fluff(V, F, 0.006, 50, 62)
+    pom = piece("Santa_Pompom", V, F, S["fur"], head, WHITE, uv=0.12, target=900)
+    set_cols(lids, np.tile(lids_col, (len(lids.data.vertices), 1)))
+    parts["Santa_Head"] = [face, lids, eye, specs, *base, hat, brim, pom]
+
+    log("santa AO")
+    allp = [o for v in parts.values() for o in v if o is not eye]
+    bake_ao(allp, dist=0.08, rays=18, strength=0.8)
+
+    log("santa shell fur")
+    PILE = [mat(f"Santa_FurPile{k}", tex_pile(k), None, rough=0.95, sheen=0.4) for k in range(3)]
+    for m in PILE:
+        nt = m.node_tree
+        tx = next(n for n in nt.nodes if n.type == 'TEX_IMAGE')
+        rd = nt.nodes.new("ShaderNodeMath"); rd.operation = 'ROUND'
+        nt.links.new(tx.outputs["Alpha"], rd.inputs[0])
+        nt.links.new(rd.outputs[0], nt.nodes["Principled BSDF"].inputs["Alpha"])
+    for nm, obs in parts.items():
+        for ob in [o for o in obs if o.data.materials[0] == S["fur"]]:
+            Nw = world_normals(ob)
+            for k, m in enumerate(PILE):
+                me = ob.data.copy()
+                co = np.empty(len(me.vertices) * 3); me.vertices.foreach_get("co", co)
+                me.vertices.foreach_set("co", (co.reshape(-1, 3) + Nw * 0.0017 * (k + 1)).ravel())
+                me.materials[0] = m
+                ca = me.color_attributes["Col"]
+                c = np.empty(len(ca.data) * 4, np.float32); ca.data.foreach_get("color", c)
+                c = c.reshape(-1, 4); c[:, :3] = np.clip(c[:, :3] * (1.08 + 0.06 * k), 0, 1)
+                ca.data.foreach_set("color", c.ravel())
+                obs.append(add(ob.name + f"_Pile{k}", me, ob.matrix_basis.copy(), ob.parent))
+
+    log("santa hair strands")
+    for nm, Rs in hair.items():   # own objects (no vertex colours), children of the node
+        for i, R in enumerate(Rs):
+            ribbon_ob(f"{nm}_Strands{i}", R, S["strands"], nodes[nm])
+    for nm, obs in parts.items():
+        tgt = obs[0]
+        join_into(tgt, obs[1:])
+        tgt.name = nm + "_Mesh"
+    nodes["Santa_Head"].scale = (1.13, 1.13, 1.13)   # cartoon proportions: a bigger, friendlier head
+    root["anim"] = ("knock: ArmR forward/up + ForearmR taps; wave: ArmR out/up, ForearmR sways; "
+                    "head: nod X / tilt Z; walk: legs swing X; fade: material opacity")
+    return root
+
+
+# =========================================================================== SLEIGH SILHOUETTE (finale sky)
+# blender -b --factory-startup -P tree/build_props.py -- --only sleigh  ->  site/public/textures/sleigh_sheet.png
+# Santa's sleigh and nine reindeer (four pairs + the lead) in a flying gallop, sculpted as SDFs and rendered side-on
+# as flat black silhouettes: 8 frames of the gallop stacked top to bottom (1024x256 each, alpha = coverage).
+def build_sleigh_sheet(frames=8):
+    log("sleigh silhouette")
+    blk = bpy.data.materials.new("Silhouette")
+    col = bpy.data.collections.new("Sleigh"); scene.collection.children.link(col)
+
+    def ob_from(name, prims, lo, hi, h=0.014):
+        G = Grid(lo, hi, h).apply(prims)
+        V, F = sdf_mesh(G)
+        V = taubin(V, F, 2)
+        me = bpy.data.meshes.new(name)
+        me.from_pydata([tuple(v) for v in V], [], [tuple(int(i) for i in f) for f in F])
+        me.materials.append(blk)
+        o = bpy.data.objects.new(name, me); col.objects.link(o)
+        return o
+
+    def deer(x0, z0, y0, ph, lead=False):
+        c = np.array([x0, y0, z0])
+        P = lambda q: c + np.array(q, np.float64)
+        pr = [(Ell(P((0, 0, 1.0)), (0.52, 0.2, 0.24), np.array(Matrix.Rotation(0.08, 3, 'Y'))), 0.0, "union"),
+              (Ell(P((-0.36, 0, 1.03)), (0.25, 0.19, 0.29)), 0.12, "union"),
+              (Ell(P((0.36, 0, 1.06)), (0.24, 0.19, 0.25)), 0.12, "union"),
+              (Cone(P((-0.42, 0, 1.12)), P((-0.70, 0, 1.46)), 0.14, 0.085), 0.08, "union"),
+              (Ell(P((-0.81, 0, 1.53)), (0.15, 0.085, 0.095), np.array(Matrix.Rotation(-0.35, 3, 'Y'))), 0.05, "union"),
+              (Ell(P((-0.96, 0, 1.47)), (0.085, 0.06, 0.065)), 0.04, "union"),
+              (Ell(P((0.6, 0, 1.18)), (0.07, 0.05, 0.045), np.array(Matrix.Rotation(-0.6, 3, 'Y'))), 0.03, "union")]
+        for sy in (-1, 1):
+            pr.append((Cone(P((-0.74, 0.05 * sy, 1.6)), P((-0.64, 0.12 * sy, 1.67)), 0.032, 0.01), 0.02, "union"))
+            beam = [P(q) for q in ((-0.77, 0.04 * sy, 1.61), (-0.74, 0.10 * sy, 1.82), (-0.6, 0.15 * sy, 1.98), (-0.44, 0.13 * sy, 2.06))]
+            for i in range(3):
+                pr.append((Cone(beam[i], beam[i + 1], 0.024 - i * 0.004, 0.02 - i * 0.004), 0.01, "union"))
+            for a, tip in ((0, (-0.9, 0.06, 1.76)), (1, (-0.82, 0.12, 1.98)), (2, (-0.66, 0.14, 2.16)), (2, (-0.5, 0.15, 2.2))):
+                b = (beam[a] + beam[a + 1]) / 2
+                pr.append((Cone(b, P((tip[0], tip[1] * sy, tip[2])), 0.014, 0.006), 0.008, "union"))
+        # legs: flying gallop. fore legs fold under the chest, hind legs stretch back; phase ph per deer
+        for sy, off in ((-1, 0.0), (1, 0.35)):
+            f = ph + off
+            for hip, L1, L2, base, amp, knee in (((-0.36, 0.1, 0.92), 0.4, 0.38, 0.75, 0.45, -1.5), ((0.38, 0.1, 0.95), 0.42, 0.42, -0.55, 0.4, 0.9)):
+                a1 = base + amp * math.sin(f)
+                a2 = a1 + knee * (0.55 + 0.45 * math.sin(f + 1.2))
+                h0 = P((hip[0], hip[1] * sy, hip[2]))
+                k = h0 + np.array([-math.sin(a1) * L1, 0, -math.cos(a1) * L1])
+                e = k + np.array([-math.sin(a2) * L2, 0, -math.cos(a2) * L2])
+                pr += [(Cone(h0, k, 0.07, 0.04), 0.05, "union"), (Cone(k, e, 0.035, 0.022), 0.02, "union"),
+                       (Ell(e, (0.035, 0.03, 0.03)), 0.015, "union")]
+        return ob_from("Deer", pr, c + np.array([-1.3, -0.5, -0.1]), c + np.array([1.2, 0.5, 2.4]))
+
+    def profile(pts, half):
+        """A closed 2D outline in XZ (corners rounded by Chaikin), extruded +-half in Y."""
+        P = np.array(pts, np.float64)
+        for _ in range(4):
+            Q = np.roll(P, -1, 0)
+            P = np.stack([0.75 * P + 0.25 * Q, 0.25 * P + 0.75 * Q], 1).reshape(-1, 2)
+        A, E = P, np.roll(P, -1, 0) - P
+
+        def f(X, Y, Z):
+            x, z = X[:, :1, :, None], Z[:, :1, :, None]
+            wx, wz = x - A[:, 0], z - A[:, 1]
+            t = np.clip((wx * E[:, 0] + wz * E[:, 1]) / (E ** 2).sum(1), 0, 1)
+            d = np.sqrt(((wx - E[:, 0] * t) ** 2 + (wz - E[:, 1] * t) ** 2).min(-1))
+            c1, c2 = z >= A[:, 1], z < A[:, 1] + E[:, 1]
+            c3 = E[:, 0] * wz > E[:, 1] * wx
+            inside = (((c1 & c2 & c3) | (~c1 & ~c2 & ~c3)).sum(-1) % 2) == 1
+            return np.maximum(np.where(inside, -d, d), np.abs(Y) - half)
+        return Fn(f, (P[:, 0].min() - 0.05, -half - 0.05, P[:, 1].min() - 0.05), (P[:, 0].max() + 0.05, half + 0.05, P[:, 1].max() + 0.05))
+
+    def sleigh_static():
+        """Sleigh (swooping body, scroll curls, runners), seated Santa (rein hand forward, beard, hat streaming
+        back) and an open sack of presents. Faces -X (the team pulls to the left)."""
+        pr = []
+        for sy in (-0.34, 0.34):
+            path = [Vector(v) for v in bezier([(2.2, sy, 0.1), (1.0, sy, 0.0), (-0.3, sy, 0.0), (-0.75, sy, 0.25), (-0.55, sy, 0.65), (-0.33, sy, 0.47)], 34)]
+            pr += [(Cone(np.array(path[i]), np.array(path[i + 1]), 0.026), 0.0, "union") for i in range(34)]
+            for x in (0.1, 0.95, 1.8):
+                pr.append((Cone((x, sy, 0.03), (x + 0.05, sy, 0.42), 0.024), 0.01, "union"))
+        body = [(0.05, 0.40), (-0.10, 0.55), (-0.22, 0.78), (-0.32, 0.99), (-0.12, 0.99), (0.10, 0.86), (0.45, 0.81),
+                (0.85, 0.89), (1.10, 1.08), (1.20, 1.32), (1.32, 1.24), (1.42, 1.02), (1.70, 0.99), (1.92, 1.18),
+                (2.02, 1.38), (2.08, 1.10), (2.00, 0.62), (1.86, 0.40)]
+        pr += [(profile(body, 0.40), 0.0, "union"),
+               (torus((-0.36, 0, 1.06), (0, 1, 0), 0.085, 0.034), 0.02, "union"),                      # scroll curls
+               (torus((2.05, 0, 1.43), (0, 1, 0), 0.075, 0.036), 0.02, "union")]
+        S = []   # Santa, sitting back against the seat
+        S += [(Ell((1.04, 0, 0.98), (0.26, 0.25, 0.20)), 0.0, "union"),                                  # seat
+              (Ell((0.82, 0, 1.12), (0.30, 0.27, 0.28)), 0.08, "union"),                                 # round belly
+              (Ell((0.97, 0, 1.40), (0.20, 0.22, 0.21)), 0.10, "union"),                                 # chest
+              (Cone((1.0, 0, 1.0), (0.60, 0, 1.03), 0.13, 0.115), 0.06, "union"),                        # thighs -> knees
+              (Cone((0.60, 0, 1.0), (0.52, 0, 0.74), 0.09, 0.08), 0.03, "union"),
+              (Ell((0.89, 0, 1.71), (0.115, 0.11, 0.125)), 0.05, "union"),                               # head
+              (Ell((0.772, 0, 1.705), (0.036, 0.03, 0.03)), 0.015, "union")]                             # nose
+        S += chain([((0.85, 0, 1.66), 0.10), ((0.75, 0, 1.55), 0.085), ((0.67, 0, 1.45), 0.055), ((0.61, 0, 1.37), 0.02)], 0.03)  # beard
+        S += [(Ell((0.725, 0, 1.51), (0.05, 0.08, 0.045)), 0.03, "union"), (Ell((0.665, 0, 1.43), (0.035, 0.06, 0.035)), 0.025, "union"),
+              (Ell((0.79, 0, 1.655), (0.05, 0.10, 0.03)), 0.02, "union")]                                # moustache
+        hp = np.array([tuple(v) for v in bezier([(0.90, 0, 1.83), (0.97, 0, 2.06), (1.12, 0, 2.06), (1.13, 0, 1.80)], 12)])
+        hr = [0.118 * (1 - i / 12) ** 0.85 + 0.025 for i in range(13)]
+        S += [(Cone(hp[i], hp[i + 1], hr[i], hr[i + 1]), 0.02, "union") for i in range(12)]           # hat, streaming back
+        S += [(Cone((0.775, 0, 1.79), (1.01, 0, 1.83), 0.05), 0.02, "union"),                           # fur brim
+              (Ell(hp[-1] + np.array([0.0, 0, -0.035]), (0.058, 0.058, 0.058)), 0.01, "union")]        # pompom
+        Sh, E2, H2 = np.array((0.92, 0, 1.47)), np.array((0.80, 0, 1.24)), np.array((0.52, 0, 1.31))     # reins arm
+        S += [(Cone(Sh, E2, 0.08, 0.07), 0.04, "union"), (Cone(E2, H2, 0.07, 0.058), 0.03, "union"),
+              (Cone(H2 + np.array([0.035, 0, 0]), H2 + np.array([0.005, 0, 0]), 0.066), 0.01, "union"),   # cuff
+              (Ell(H2 + np.array([-0.04, 0, 0.0]), (0.06, 0.045, 0.05)), 0.02, "union")]                 # mitten
+        # the sack, open, presents poking out; a candy cane hooked on the rim
+        dx = 0.08
+        S += [(Ell((1.60 + dx, 0, 1.30), (0.30, 0.32, 0.36)), 0.0, "union"),
+              (Ell((1.47 + dx, 0, 1.53), (0.14, 0.2, 0.14)), 0.08, "union"), (Ell((1.74 + dx, 0, 1.52), (0.14, 0.2, 0.15)), 0.08, "union"),
+              (RBox((1.52 + dx, 0, 1.74), (0.085, 0.08, 0.075), 0.012, np.array(Matrix.Rotation(0.3, 3, 'Y'))), 0.03, "union"),
+              (RBox((1.77 + dx, 0, 1.70), (0.06, 0.07, 0.10), 0.01, np.array(Matrix.Rotation(-0.35, 3, 'Y'))), 0.03, "union"),
+              (torus((1.50 + dx, 0, 1.85), (1, 0, 0.3), 0.03, 0.011), 0.0, "union"), (torus((1.55 + dx, 0, 1.85), (1, 0, -0.3), 0.03, 0.011), 0.0, "union"),
+              (Cone((1.65 + dx, 0, 1.62), (1.65 + dx, 0, 1.98), 0.018), 0.01, "union")]
+        cane = [np.array(v) + np.array((dx, 0, 0)) for v in bezier([(1.65, 0, 1.98), (1.65, 0, 2.07), (1.73, 0, 2.07), (1.73, 0, 2.00)], 6)]
+        S += [(Cone(cane[i], cane[i + 1], 0.018), 0.0, "union") for i in range(6)]
+        return ob_from("Sleigh", pr + S, (-0.9, -0.6, -0.1), (2.3, 0.6, 2.2), 0.012)
+
+    def wave_arm(ph):
+        """Santa's far arm, raised and waving (swings with the gallop frame)."""
+        S0 = np.array((1.03, 0, 1.55))
+        E = S0 + 0.29 * unit((0.80, 0, 0.62))      # up and back, clear of the hat
+        w = 0.16 + 0.26 * math.sin(ph)
+        d = np.array((math.sin(w), 0, math.cos(w)))
+        H = E + 0.23 * d
+        side = np.array((-d[2], 0, d[0]))       # forward of the hand (toward -x when upright)
+        pr = [(Ell(S0, (0.09, 0.09, 0.09)), 0.0, "union"), (Cone(S0, E, 0.078, 0.068), 0.04, "union"),
+              (Cone(E, H, 0.066, 0.056), 0.03, "union"), (Cone(H - d * 0.02, H + d * 0.012, 0.066), 0.01, "union"),
+              (Ell(H + d * 0.07, (0.048, 0.045, 0.07), np.array(Matrix.Rotation(-w, 3, 'Y'))), 0.02, "union"),
+              (Cone(H + d * 0.05 - side * 0.035, H + d * 0.085 - side * 0.07, 0.02, 0.016), 0.012, "union")]   # thumb
+        return ob_from("WaveArm", pr, (0.8, -0.3, 1.3), (1.7, 0.3, 2.4), 0.010)
+
+    sl = sleigh_static()
+    ranks = [(-1.55 - 1.72 * r, 0.14 * r) for r in range(4)]
+    cam_d = bpy.data.cameras.new("Cam"); cam_d.type = 'ORTHO'
+    cam = bpy.data.objects.new("Cam", cam_d); col.objects.link(cam); scene.camera = cam
+    cam.rotation_euler = (math.pi / 2, 0, 0)
+    scene.render.engine = 'BLENDER_WORKBENCH'
+    sh = scene.display.shading
+    sh.light = 'FLAT'; sh.color_type = 'SINGLE'; sh.single_color = (0, 0, 0)
+    scene.render.film_transparent = True
+    scene.view_settings.view_transform = 'Standard'
+    scene.render.resolution_x, scene.render.resolution_y = 1024, 256
+    scene.render.image_settings.file_format = 'PNG'; scene.render.image_settings.color_mode = 'RGBA'
+    sheet = np.zeros((256 * frames, 1024, 4), np.float32)
+    nose = None
+    for fi in range(frames):
+        ph = 2 * math.pi * fi / frames
+        objs = []
+        for r, (x, z) in enumerate(ranks):
+            for sy, dx in ((-0.45, 0.0), (0.45, 0.16)):
+                objs.append(deer(x + dx, z, sy, ph + r * 0.9 + (0.5 if sy > 0 else 0)))
+        lx, lz = -1.55 - 1.72 * 4, 0.14 * 4
+        objs.append(deer(lx, lz, 0.0, ph + 3.9))
+        # traces: sleigh front -> each rank -> the lead, at chest height
+        pts = [(-0.35, 0, 0.75)] + [(x - 0.35, 0, z + 1.0) for x, z in ranks] + [(lx - 0.35, 0, lz + 1.05)]
+        tr = [(Cone(pts[i], (pts[i + 1][0] + 0.6, 0, pts[i + 1][2] + 0.02), 0.018), 0.0, "union") for i in range(len(pts) - 1)]
+        tr.append((Cone((0.55, -0.2, 1.33), (ranks[0][0] - 0.75, 0, ranks[0][1] + 1.48), 0.012), 0.0, "union"))   # reins
+        objs.append(wave_arm(ph))
+        objs.append(ob_from("Traces", tr, (lx - 1, -0.3, -0.2), (0.7, 0.3, 2.2), 0.012))
+        if fi == 0:
+            lo = np.min([np.array(o.bound_box).min(0) for o in objs + [sl]], 0)
+            hi = np.max([np.array(o.bound_box).max(0) for o in objs + [sl]], 0)
+            cx, cz = (lo[0] + hi[0]) / 2, (lo[2] + hi[2]) / 2
+            cam_d.ortho_scale = max(hi[0] - lo[0], (hi[2] - lo[2]) * 4) * 1.03
+            cam.location = (cx, -20, cz)
+            s_ = cam_d.ortho_scale
+            nx, nz = lx - 1.04, lz + 1.47   # the lead's nose tip
+            nose = (0.5 + (nx - cx) / s_, 0.5 - (nz - cz) / (s_ / 4))
+        out = os.path.join(TEX, f"sleigh_{fi}.png")
+        scene.render.filepath = out
+        bpy.ops.render.render(write_still=True)
+        img = bpy.data.images.load(out)
+        px = np.array(img.pixels[:], np.float32).reshape(256, 1024, 4)[::-1]
+        sheet[fi * 256:(fi + 1) * 256] = px
+        bpy.data.images.remove(img)
+        for o in objs:
+            bpy.data.objects.remove(o)
+        log(f"  frame {fi}")
+    rgba = np.zeros_like(sheet); rgba[..., 3] = np.clip(sheet[..., 3], 0, 1)
+    dst = os.path.join(ROOT, "site", "public", "textures"); os.makedirs(dst, exist_ok=True)
+    im = bpy.data.images.new("SleighSheet", 1024, 256 * frames, alpha=True)
+    im.pixels.foreach_set(rgba[::-1].ravel())
+    im.filepath_raw = os.path.join(dst, "sleigh_sheet.png"); im.file_format = 'PNG'
+    im.save()
+    log("sleigh sheet done; nose uv", nose)
+
+
 # =========================================================================== main
 STATS = {}
 if ONLY in ("all", "chair"):
@@ -2107,6 +2951,11 @@ if ONLY in ("all", "chair"):
     bake_ao(parts, dist=0.10, rays=24, strength=0.8)
 if ONLY in ("all", "dog"):
     build_dog()  # noqa: F821  (defined above)
+if ONLY == "santa":
+    build_santa()
+if ONLY == "sleigh":
+    build_sleigh_sheet()
+    sys.exit(0)
 
 tris = {}
 for ob in COL.all_objects:
@@ -2115,18 +2964,18 @@ for ob in COL.all_objects:
 log("tris", sum(tris.values()), tris)
 
 bpy.context.preferences.filepaths.save_version = 0
-blend = os.path.join(ROOT, "dist", "ikons_props.blend")
+blend = os.path.join(ROOT, "dist", "ikons_santa.blend" if ONLY == "santa" else "ikons_props.blend")
 bpy.ops.wm.save_as_mainfile(filepath=blend, compress=True)
 if not NOEXPORT:
     log("export")
     bpy.ops.object.select_all(action='DESELECT')
     for ob in COL.all_objects:
         ob.select_set(True)
-    glb = os.path.join(OUT, "props.glb")
+    glb = os.path.join(OUT, "santa.glb" if ONLY == "santa" else "props.glb")
     bpy.ops.export_scene.gltf(filepath=glb, export_format='GLB', use_selection=True, export_yup=True,
                               export_apply=True, export_vertex_color='ACTIVE', export_extras=True,
                               export_image_format='WEBP', export_image_quality=82, export_cameras=False,
-                              export_lights=False)
+                              export_lights=False, export_meshopt_compression_enable=ONLY == "santa")
     log("glb", os.path.getsize(glb) / 1e6, "MB")
 bpy.ops.file.pack_all()
 bpy.ops.wm.save_as_mainfile(filepath=blend, compress=True)

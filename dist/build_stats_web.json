@@ -81,14 +81,39 @@
    "total": 20592
   },
   "Star": {
+   "tris": 100,
+   "instances": 1,
+   "total": 100
+  },
+  "StarCore": {
    "tris": 40,
    "instances": 1,
    "total": 40
   },
-  "StarMount": {
-   "tris": 16,
+  "StarRays": {
+   "tris": 40,
    "instances": 1,
-   "total": 16
+   "total": 40
+  },
+  "StarGem": {
+   "tris": 128,
+   "instances": 1,
+   "total": 128
+  },
+  "StarTrim": {
+   "tris": 928,
+   "instances": 1,
+   "total": 928
+  },
+  "StarCollar": {
+   "tris": 192,
+   "instances": 1,
+   "total": 192
+  },
+  "StarMount": {
+   "tris": 560,
+   "instances": 1,
+   "total": 560
   },
   "TreeSkirt": {
    "tris": 7488,
@@ -108,6 +133,6 @@
  "bows": 7,
  "static_ornaments": {},
  "wish_slots": 230,
- "total_tris": 1862738,
- "unique_tris": 56500
+ "total_tris": 1864670,
+ "unique_tris": 58432
 }

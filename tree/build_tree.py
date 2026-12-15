@@ -218,8 +218,6 @@ M["green"] = principled("Green_Lacquer", **{"Base Color": (0.010, 0.050, 0.026, 
 M["cap"] = principled("Cap_BrushedGold", **{"Base Color": (0.80, 0.62, 0.36, 1), "Metallic": 1.0, "Roughness": 0.32})[0]
 M["wish"] = principled("Wish_Pearl", **{"Base Color": (0.80, 0.78, 0.74, 1), "Metallic": 0.15, "Roughness": 0.22,
                                        "Coat Weight": 1.0, "Coat Roughness": 0.04})[0]
-M["star"] = principled("Star_Gold", **{"Base Color": (0.92, 0.52, 0.13, 1), "Metallic": 1.0, "Roughness": 0.16,
-                                      "Emission Color": (1.0, 0.55, 0.18, 1), "Emission Strength": 0.18})[0]
 M["bulb_warm"] = principled("Bulb_WarmWhite", **{"Base Color": (1, 0.85, 0.6, 1), "Roughness": 0.3,
                                                 "Emission Color": (1.0, 0.70, 0.40, 1), "Emission Strength": 55.0})[0]
 M["bulb_gold"] = principled("Bulb_Gold", **{"Base Color": (1, 0.7, 0.35, 1), "Roughness": 0.3,
@@ -742,38 +740,269 @@ for i, p in enumerate(bulbs + wire_pts):
 KD_BULB.balance()
 
 # --------------------------------------------------------------------------- star topper
+# Heirloom topper: a hammered-gold bezel frame around a faceted amber-glass star that is lit from
+# inside (emissive map: hot centre, light running out along each point), champagne rays between the
+# arms, a crystal centre stone in a gold bezel, bead finials, a collar tube and a spiral clip on the
+# leader. The Star node keeps its old transform; every part is a child of it (it turns to face the room).
 log("star")
+SRNG = np.random.default_rng(SEED + 4242)  # own stream: the shared rng (and so every wish slot) is untouched
+STAR_R, STAR_RI = 0.175, 0.074
+STAR_Z = H + 0.072 + 0.02
+STAR_UV = 0.19      # amber core: planar front projection, half-size (m)
+HAMMER_UV = 0.11    # gold parts: one hammered tile per 11 cm
 
 
-def build_star(r_out=0.175, r_in=0.074, rim=0.016, apex=0.068, bevel=0.0):
-    out2 = []
+def _srgb(lin):
+    lin = np.clip(lin, 0, None)
+    return np.where(lin <= 0.0031308, lin * 12.92, 1.055 * np.power(lin, 1 / 2.4) - 0.055)
+
+
+def make_star_textures(n=512):
+    g = (np.arange(n) + 0.5) / n
+    X, Y = np.meshgrid(g, g)
+    d = np.full((n, n), 9.0)
+    for px, py in SRNG.random((80, 2)):  # hammer blows: tileable cells, a shallow cup inside each
+        dx = np.abs(X - px)
+        dy = np.abs(Y - py)
+        dx, dy = np.minimum(dx, 1 - dx), np.minimum(dy, 1 - dy)
+        d = np.minimum(d, dx * dx + dy * dy)
+    cup = d / d.max()
+    fine = fft_noise(n, 1.2, 1.0, 1.0, SEED + 77)
+    hgt = cup + 0.05 * fine
+    gx = (np.roll(hgt, -1, 1) - np.roll(hgt, 1, 1)) * 0.5
+    gy = (np.roll(hgt, -1, 0) - np.roll(hgt, 1, 0)) * 0.5
+    s = 26.0
+    nx, ny, nz = -gx * s, -gy * s, np.ones_like(gx)
+    ln = np.sqrt(nx ** 2 + ny ** 2 + nz ** 2)
+    nrm = save_png("star_hammered_normal", np.stack([nx / ln, ny / ln, nz / ln], -1) * 0.5 + 0.5, noncolor=True)
+    # gold: brighter on the struck ridges, a touch deeper and warmer in the cups, faint tarnish
+    lo, hi = np.array([0.66, 0.30, 0.055]), np.array([0.98, 0.57, 0.16])
+    k = np.clip(cup * 1.6, 0, 1)[..., None] ** 0.8
+    lin = lo + (hi - lo) * k
+    lin *= (0.9 + 0.12 * fine)[..., None]
+    alb = save_png("star_gold_albedo", _srgb(lin))
+    # amber core emission, in the core's planar UV (u = x, v = z): hot centre, light running out
+    # along each point, cooler toward the tips
+    gu = (np.arange(n) + 0.5) / n * 2 - 1
+    U, V = np.meshgrid(gu * STAR_UV, gu * STAR_UV)
+    r = np.sqrt(U ** 2 + V ** 2)
+    th = np.arctan2(V, U) - math.pi / 2
+    arms = np.cos(th * 5) * 0.5 + 0.5
+    sec = np.mod(th + math.pi / 5, 2 * math.pi / 5) - math.pi / 5   # angle from the nearest tip's ridge
+    facet = np.where(sec > 0, 1.0, 0.58)                             # the two facets of an arm differ
+    ridge = 0.35 * np.exp(-(sec / 0.06) ** 2) * np.clip(1 - r / 0.16, 0, 1)
+    e = 0.9 * np.exp(-(r / 0.05) ** 2) + (0.5 * np.exp(-(r / 0.12) ** 2) * (0.55 + 0.45 * arms ** 3) + 0.10) * facet + ridge
+    e *= 0.92 + 0.08 * fft_noise(n, 1.4, 1.0, 1.0, SEED + 78)
+    e = np.clip(e / 1.3, 0, 1)
+    warm = np.array([1.0, 0.22, 0.02])
+    hot = np.array([1.0, 0.56, 0.16])
+    t = np.clip(e * 1.3 - 0.2, 0, 1)[..., None]
+    col = (warm + (hot - warm) * t) * e[..., None]
+    emi = save_png("star_amber_emission", _srgb(col))
+    return alb, nrm, emi
+
+
+STAR_ALB, STAR_NRM, STAR_EMI = make_star_textures()
+
+
+def mat_star(name, base=None, img=None, emi_img=None, nstr=0.0, emission=(1, 0.6, 0.25), strength=0.0, **kw):
+    m, nt, bsdf = principled(name, **kw)
+    if base is not None:
+        bsdf.inputs["Base Color"].default_value = (*base, 1)
+    if img is not None:
+        nt.links.new(tex_node(nt, img).outputs["Color"], bsdf.inputs["Base Color"])
+    if nstr:
+        nm = nt.nodes.new("ShaderNodeNormalMap")
+        nm.inputs["Strength"].default_value = nstr
+        nt.links.new(tex_node(nt, STAR_NRM, noncolor=True).outputs["Color"], nm.inputs["Color"])
+        nt.links.new(nm.outputs["Normal"], bsdf.inputs["Normal"])
+    bsdf.inputs["Emission Color"].default_value = (*emission, 1)
+    if emi_img is not None:
+        nt.links.new(tex_node(nt, emi_img).outputs["Color"], bsdf.inputs["Emission Color"])
+    bsdf.inputs["Emission Strength"].default_value = strength
+    return m
+
+
+M["star"] = mat_star("Star_Gold", img=STAR_ALB, nstr=0.5, strength=0.03, Metallic=1.0, Roughness=0.19)
+M["star_rays"] = mat_star("Star_Champagne", base=(0.93, 0.70, 0.40), nstr=0.4, strength=0.03, Metallic=1.0,
+                          Roughness=0.3)
+M["star_amber"] = mat_star("Star_AmberGlass", base=(0.32, 0.11, 0.025), emi_img=STAR_EMI, strength=2.5,
+                           Metallic=0.0, Roughness=0.05, **{"Coat Weight": 0.0})
+M["star_gem"] = mat_star("Star_Crystal", base=(0.95, 0.9, 0.8), emi_img=STAR_EMI, strength=4.0,
+                         Metallic=0.0, Roughness=0.02)
+
+
+def star_outline(ro, ri, y=0.0, n=5):
+    return [Vector(((ro if k % 2 == 0 else ri) * math.cos(math.pi / 2 + k * math.pi / n), y,
+                    (ro if k % 2 == 0 else ri) * math.sin(math.pi / 2 + k * math.pi / n))) for k in range(2 * n)]
+
+
+def inset(poly, w, y):
+    """Miter offset of a CCW (x, z) polygon toward its centre by a constant width w."""
+    out = []
+    m = len(poly)
+    for i in range(m):
+        a, b, c = poly[i - 1], poly[(i)], poly[(i + 1) % m]
+        e1, e2 = (b - a).normalized(), (c - b).normalized()
+        n1, n2 = Vector((-e1.z, 0, e1.x)), Vector((-e2.z, 0, e2.x))
+        mi = (n1 + n2).normalized()
+        p = b + mi * (w / max(n1.dot(mi), 0.2))
+        out.append(Vector((p.x, y, p.z)))
+    return out
+
+
+def ring_faces(A, B, faces):
+    n = len(A)
+    for k in range(n):
+        k2 = (k + 1) % n
+        faces.append((A[k], A[k2], B[k2], B[k]))
+
+
+def pmesh(name, verts, faces, uv_scale, smooth=False, recalc=True, mat=None):
+    """Mesh with a planar front (x, z) UV projection."""
+    fuv = [[(verts[i][0] / (2 * uv_scale) + 0.5, verts[i][2] / (2 * uv_scale) + 0.5) for i in f] for f in faces]
+    return with_mat(make_mesh(name, verts, faces, fuv, smooth=smooth, recalc=recalc), mat)
+
+
+def build_star_frame(w=0.021):
+    """Bezel frame (front ridge, inner lip), closed by a hidden floor and a faceted gold back."""
+    P = star_outline(STAR_R, STAR_RI)
+    rings = [
+        [Vector((p.x, 0.009, p.z)) for p in P],      # back outer edge
+        [Vector((p.x, -0.006, p.z)) for p in P],     # front outer edge
+        inset(P, w * 0.42, -0.0185),                 # ridge
+        inset(P, w, -0.012),                         # inner lip
+        inset(P, w, -0.003),                         # step down into the cavity (the amber sits here)
+    ]
+    verts, faces, idx = [], [], []
+    for R in rings:
+        idx.append(list(range(len(verts), len(verts) + len(R))))
+        verts += R
+    for A, B in zip(idx, idx[1:]):
+        ring_faces(B, A, faces)
+    c = len(verts)
+    verts.append(Vector((0, -0.003, 0)))
     for k in range(10):
-        a = math.pi / 2 + k * math.pi / 5
-        r = r_out if k % 2 == 0 else r_in
-        out2.append((r * math.cos(a), r * math.sin(a)))
-    verts = [(x, -rim, y) for x, y in out2] + [(x, rim, y) for x, y in out2] + [(0, -apex, 0), (0, apex, 0)]
-    F, Bk = 20, 21
-    faces = []
+        faces.append((idx[-1][k], idx[-1][(k + 1) % 10], c)[::-1])
+    # back: a low faceted pyramid, the classic star back
+    a = len(verts)
+    verts.append(Vector((0, 0.034, 0)))
     for k in range(10):
-        k2 = (k + 1) % 10
-        faces.append((k, k2, 10 + k2, 10 + k))       # rim
-        faces.append((F, k2, k))                     # front facets
-        faces.append((Bk, 10 + k, 10 + k2))          # back facets
+        faces.append((idx[0][k], a, idx[0][(k + 1) % 10]))
     return verts, faces
 
 
-sv2, sf2 = build_star()
-star_me = with_mat(make_mesh("Star", sv2, sf2, smooth=False, recalc=True), M["star"])
-STAR_Z = H + 0.072 + 0.02
+def build_star_core(w=0.021, apex=-0.062, cut=0.74):
+    """Faceted amber star in the frame: two planar facets per arm, truncated under the centre stone."""
+    P = star_outline(STAR_R, STAR_RI)
+    C0 = inset(P, w * 0.8, -0.004)
+    top = Vector((0, apex, 0))
+    C1 = [p.lerp(top, cut) for p in C0]
+    verts = C0 + C1
+    faces = []
+    ring_faces(list(range(10)), list(range(10, 20)), faces)
+    c = len(verts)
+    verts.append(Vector((0, C1[0].y, 0)))
+    for k in range(10):
+        faces.append((10 + k, 10 + (k + 1) % 10, c))
+    b = len(verts)  # hidden flat back closes the solid
+    verts.append(Vector((0, -0.002, 0)))
+    for k in range(10):
+        faces.append(((k + 1) % 10, k, b))
+    return verts, faces
+
+
+def build_star_rays(r0=0.035, r1=0.142, rw=0.068, hw=0.0155, dz=0.011):
+    """Five champagne diamonds between the arms (a second, smaller star behind the first)."""
+    verts, faces = [], []
+    for k in range(5):
+        a = math.pi / 2 + math.pi / 5 + k * 2 * math.pi / 5
+        d, s = Vector((math.cos(a), 0, math.sin(a))), Vector((-math.sin(a), 0, math.cos(a)))
+        o = len(verts)
+        verts += [d * r0 + Vector((0, 0.002, 0)), d * rw + s * hw, d * r1 + Vector((0, 0.002, 0)), d * rw - s * hw,
+                  d * rw + Vector((0, -dz, 0)), d * rw + Vector((0, dz + 0.004, 0))]
+        for i in range(4):
+            j = (i + 1) % 4
+            faces.append((o + i, o + j, o + 4))
+            faces.append((o + j, o + i, o + 5))
+    return verts, faces
+
+
+def build_gem(y0=-0.0455):
+    """Small round brilliant, table toward the viewer (-Y)."""
+    prof = [(0, 0.0205), (0.0105, 0.0205), (0.0172, 0.0150), (0.0192, 0.0105), (0.0192, 0.0090), (0, 0.0)]
+    gv, gf = lathe(prof, 16)
+    for i in range(len(gv)):  # crown facets: twist alternate rings half a step
+        x, y, z = gv[i]
+        if abs(z - 0.0150) < 1e-6:
+            a = math.pi / 16
+            x, y = x * math.cos(a) - y * math.sin(a), x * math.sin(a) + y * math.cos(a)
+        gv[i] = (x, y0 - z + 0.009, y)
+    return gv, gf
+
+
+def ball(c, r, seg=8, rings=5):
+    prof = [(r * math.sin(math.pi * i / rings), r * math.cos(math.pi * i / rings)) for i in range(rings + 1)]
+    v, f = lathe(prof, seg)
+    return [(x + c.x, y + c.y, z + c.z) for x, y, z in v], f
+
+
+def merge(*parts):
+    V, F = [], []
+    for v, f in parts:
+        o = len(V)
+        V += [tuple(p) for p in v]
+        F += [tuple(i + o for i in ff) for ff in f]
+    return V, F
+
+
+fv_, ff_ = build_star_frame()
+star_me = pmesh("Star", fv_, ff_, HAMMER_UV, mat=M["star"])
 star = add_obj("Star", star_me, C_TREE, TREE, Matrix.Translation((0, 0, STAR_Z)))
 bev = star.modifiers.new("Bevel", 'BEVEL')
-bev.width = 0.003
+bev.width = 0.0016
 bev.segments = 2
 bev.limit_method = 'ANGLE'
-bev.angle_limit = math.radians(20)
-# mount spike from leader into star
-mv, mf, muv = tube([Vector((0, 0, H - 0.08)), Vector((0, 0, STAR_Z - 0.03))], [0.006, 0.004], 8, v_scale=1)
-add_obj("StarMount", with_mat(make_mesh("StarMount", mv, mf, muv), M["cap"]), C_TREE, TREE)
+bev.angle_limit = math.radians(25)
+bev.harden_normals = False
+
+cv_, cf_ = build_star_core()
+add_obj("StarCore", pmesh("StarCore", cv_, cf_, STAR_UV, mat=M["star_amber"]), C_TREE, star)
+rv_, rf_ = build_star_rays()
+rays = add_obj("StarRays", pmesh("StarRays", rv_, rf_, HAMMER_UV, mat=M["star_rays"]), C_TREE, star)
+gv_, gf_ = build_gem()
+# each facet samples its own spot of the amber glow map: a scintillating citrine, hot table, darker flanks
+gem_uv = []
+for f in gf_:
+    rr = 0.0 if min(gv_[i][1] for i in f) < -0.0565 else SRNG.uniform(0.01, 0.075)
+    aa = SRNG.uniform(0, 2 * math.pi)
+    gem_uv.append([(0.5 + rr * math.cos(aa) / (2 * STAR_UV), 0.5 + rr * math.sin(aa) / (2 * STAR_UV))] * len(f))
+add_obj("StarGem", with_mat(make_mesh("StarGem", gv_, gf_, gem_uv, smooth=False, recalc=True), M["star_gem"]),
+        C_TREE, star)
+# gold trim: bezel ring round the stone, bead finials on the tips and in the valleys
+bez = [Vector((0.0208 * math.cos(a), -0.0472, 0.0208 * math.sin(a))) for a in np.linspace(0, 2 * math.pi, 25)]
+bzv, bzf, _ = tube(bez, [0.0032] * len(bez), 6)
+beads = [ball(p * 1.03, 0.0052) for p in star_outline(STAR_R, STAR_RI)[0::2]]
+beads += [ball(p + Vector((0, -0.0185, 0)), 0.0034) for p in inset(star_outline(STAR_R, STAR_RI), 0.021 * 0.42, 0)[1::2]]
+tv_, tf_ = merge((bzv, bzf), *beads)
+add_obj("StarTrim", pmesh("StarTrim", tv_, tf_, HAMMER_UV, smooth=True, mat=M["star"]), C_TREE, star)
+# collar tube under the bottom valley: slides over the leader tip
+zt, zb = -0.060, H - 0.055 - STAR_Z
+col_prof = [(0, zt), (0.0074, zt), (0.0074, -0.080), (0.0102, -0.083), (0.0102, -0.089), (0.0074, -0.092),
+            (0.0074, zb + 0.008), (0.0096, zb + 0.005), (0.0096, zb), (0, zb)]
+clv, clf = lathe(col_prof, 12)
+add_obj("StarCollar", with_mat(make_mesh("StarCollar", clv, clf, [[(0.5, 0.5)] * len(f) for f in clf], recalc=True),
+                               M["star"]), C_TREE, star)
+# spiral clip: a gold wire coiled round the leader below the collar
+hp = []
+for i in range(57):
+    s_ = i / 56
+    z = H - 0.052 - 0.10 * s_
+    a = 2 * math.pi * 3.5 * s_
+    rr = trunk_r(z) + 0.0021
+    hp.append(Vector((rr * math.cos(a), rr * math.sin(a), z)))
+mv, mf, muv = tube(hp, [0.0015] * len(hp), 5, v_scale=1)
+add_obj("StarMount", with_mat(make_mesh("StarMount", mv, mf, muv), M["star"]), C_TREE, TREE)
 
 # --------------------------------------------------------------------------- tree skirt
 log("skirt")
@@ -1787,7 +2016,7 @@ def export_tree():
             back.append((ob, ob.data))
             ob.data = swap[ob.data]
     # real-time emissive levels (Cycles needs ~50 for small bulbs; three.js + bloom wants single digits)
-    em_web = {"bulb_warm": 7.0, "bulb_gold": 6.0, "star": 0.3}
+    em_web = {"bulb_warm": 7.0, "bulb_gold": 6.0, "star": 0.04, "star_rays": 0.04, "star_amber": 0.7, "star_gem": 1.1}
     em_back = {}
     for k, v in em_web.items():
         sock = M[k].node_tree.nodes["Principled BSDF"].inputs["Emission Strength"]

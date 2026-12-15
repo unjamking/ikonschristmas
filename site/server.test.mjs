@@ -3,9 +3,11 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import fs from 'node:fs/promises';
+import { existsSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { DatabaseSync } from 'node:sqlite';
 import { createServer, defaultPositionsPath } from './server.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -54,7 +56,10 @@ async function start(options = {}) {
     });
 
   const auth = { authorization: 'Basic ' + Buffer.from('anyone:' + PASSWORD).toString('base64') };
-  const readWishes = async () => JSON.parse(await fs.readFile(path.join(dataDir, 'wishes.json'), 'utf8'));
+  const readWishes = async () => {
+    const db = new DatabaseSync(path.join(dataDir, 'wishes.db'), { readOnly: true });
+    try { return db.prepare('SELECT id, slot, variant, text, at, ip_hash AS ipHash FROM wishes ORDER BY n').all().map((r) => ({ ...r })); } finally { db.close(); }
+  };
 
   async function close() {
     await server.flush();
@@ -372,4 +377,19 @@ test('wishes survive a restart (loaded from disk)', async () => {
   } finally {
     await s.close();
   }
+});
+
+test('an old wishes.json is imported into the database once', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ikons-mig-'));
+  const dataDir = path.join(root, 'data');
+  await fs.mkdir(dataDir);
+  const old = [{ id: 'a1', slot: POSITIONS.slots[0].id, variant: POSITIONS.variants[0].name, text: 'snow', at: '2026-12-01T00:00:00.000Z', ipHash: 'x' }];
+  await fs.writeFile(path.join(dataDir, 'wishes.json'), JSON.stringify(old));
+  const server = await createServer({ dataDir, distDir: path.join(root, 'dist'), log: false });
+  server.close();
+  const db = new DatabaseSync(path.join(dataDir, 'wishes.db'), { readOnly: true });
+  assert.equal(db.prepare('SELECT text FROM wishes').get().text, 'snow');
+  db.close();
+  assert.ok(existsSync(path.join(dataDir, 'wishes.json.imported')));
+  await fs.rm(root, { recursive: true, force: true });
 });

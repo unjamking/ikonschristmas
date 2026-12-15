@@ -707,3 +707,198 @@ if __name__ == "__main__":  # preview with system python: python3 tree/cabin_tex
         Image.fromarray((np.clip(d["normal"], 0, 1) * 255).astype(np.uint8)).save(f"{out}/{nm}_normal.png")
         Image.fromarray((np.clip(d["rough"], 0, 1) * 255).astype(np.uint8)).save(f"{out}/{nm}_rough.png")
         print(nm, round(time.time() - t, 1), "s", flush=True)
+
+
+# --------------------------------------------------------------------------- decor (detail pass)
+def planed_wood(W=1024, H=512, base=(0.42, 0.25, 0.12), seed=41):
+    """Smooth planed / varnished pine: u along the grain. Light so vertex colour can stain it darker."""
+    g = np.random.default_rng(seed)
+    yy, xx = np.mgrid[0:H, 0:W].astype(np.float64)
+    warp = fft_noise(W, H, 1.6, sx=6, seed=seed) * 40
+    rings = np.sin((yy + warp) / H * TAU * 14 + 3 * fft_noise(W, H, 1.8, sx=3, seed=seed + 1))
+    late = np.clip((rings - 0.55) / 0.45, 0, 1) ** 1.5
+    pores = band_noise(W, H, 60, 200, sx=8, seed=seed + 2)
+    blot = fft_noise(W, H, 2.0, seed=seed + 3)
+    k = 0.86 + 0.22 * blot - 0.30 * late - 0.08 * (pores > 0.62)
+    col = tint(k, base) * np.array([1.0, 0.97, 0.92])[None, None]
+    hgt = -0.6 * late - 0.4 * (pores > 0.62) + 0.3 * blot
+    rough = 0.42 + 0.12 * late + 0.1 * (1 - blot)
+    return dict(albedo=np.clip(col, 0, 1), normal=normal_from(blur(hgt, 0.8), 0.9), rough=rough)
+
+
+def plaid(T=512, seed=43):
+    """Woollen tartan (red / green / black / cream), 2/2 twill, fuzz. Tiles; 2 setts per tile."""
+    red, grn, blk, crm = (0.33, 0.02, 0.025), (0.025, 0.075, 0.04), (0.012, 0.012, 0.016), (0.62, 0.55, 0.40)
+    half_sett = [(red, 26), (blk, 6), (red, 4), (grn, 18), (crm, 3), (grn, 6), (blk, 1)]
+    seq = []
+    for c_, w_ in half_sett + half_sett[::-1]:
+        seq += [c_] * w_
+    seq = np.array(seq)                       # 128 px sett
+    reps = T // len(seq) + 1
+    stripe = np.tile(seq, (reps, 1))[:T]
+    yy, xx = np.mgrid[0:T, 0:T]
+    warp = stripe[xx]
+    weft = stripe[yy]
+    tw = ((xx + yy) // 2) % 2 == 0            # 2/2 twill diagonal
+    col = np.where(tw[..., None], warp, weft)
+    thread = 0.5 + 0.5 * np.cos(np.where(tw, xx, yy) * math.pi)
+    fuzz = fft_noise(T, T, 1.2, seed=seed)
+    col = col * (0.78 + 0.22 * thread[..., None]) * (0.85 + 0.3 * fuzz[..., None])
+    col = blur(col, 0.7)
+    hgt = 0.6 * thread + 0.4 * (((xx + yy) % 4) < 2) + 0.5 * fuzz
+    return dict(albedo=np.clip(col, 0, 1), normal=normal_from(blur(hgt, 0.6), 1.2), rough=np.full((T, T), 0.97))
+
+
+def wicker(T=512, seed=44):
+    """Willow basket weave: horizontal weavers over/under vertical stakes. u around, v up; tiles."""
+    yy, xx = np.mgrid[0:T, 0:T].astype(np.float64)
+    rh, sp = T / 24, T / 16                   # weaver height, stake spacing
+    row = np.floor(yy / rh)
+    fy = (yy % rh) / rh
+    prof = np.sin(fy * math.pi) ** 0.6
+    over = np.cos((xx / sp + row) * math.pi)  # +1 in front of the stake, -1 behind
+    over = np.tanh(over * 3.0)
+    hgt = prof * (0.55 + 0.45 * over)
+    gap = 1 - prof * (0.75 + 0.25 * over)
+    fib = band_noise(T, T, 40, 160, sx=6, seed=seed)
+    tone = fft_noise(T, T, 1.6, seed=seed + 1)
+    rowtone = np.random.default_rng(seed).uniform(0.8, 1.15, 64)[row.astype(int) % 64]
+    k = (0.45 + 0.55 * hgt) * (0.8 + 0.35 * fib) * rowtone * (0.85 + 0.3 * tone)
+    col = tint(k, (0.42, 0.27, 0.12)) * (1 - 0.75 * gap ** 3)[..., None]
+    return dict(albedo=np.clip(col, 0, 1), normal=normal_from(blur(hgt + 0.15 * fib, 0.8), 2.2),
+                rough=0.7 + 0.15 * gap)
+
+
+def _landscape(S, seed, night=False):
+    g = np.random.default_rng(seed)
+    yy, xx = np.mgrid[0:S, 0:S].astype(np.float64) / S
+    x1 = xx[0]
+
+    def ridge(base, amp, oct_):
+        h = np.zeros(S)
+        for o in range(oct_):
+            f = 2 ** o * 2
+            h += amp / (o + 1) ** 1.3 * np.sin(x1 * f * TAU / 2 + g.uniform(0, TAU))
+        return base + h
+
+    if night:
+        top, hor, mnt, hill, snow = (0.01, 0.015, 0.05), (0.10, 0.12, 0.22), (0.05, 0.06, 0.11), (0.03, 0.035, 0.06), (0.30, 0.34, 0.45)
+    else:
+        top, hor, mnt, hill, snow = (0.10, 0.17, 0.32), (0.75, 0.48, 0.30), (0.20, 0.22, 0.34), (0.12, 0.13, 0.20), (0.80, 0.80, 0.85)
+    t = np.clip(yy / 0.62, 0, 1)
+    img = lerp(np.array(top) * np.ones((S, S, 3)), np.array(hor) * np.ones((S, S, 3)), t ** 1.4)
+    if night:
+        st = g.random((S, S)) > 0.9985
+        img[st & (yy < 0.5)] = 0.8
+        d = np.hypot(xx - 0.72, yy - 0.18)
+        img = img + (np.clip((0.06 - d) / 0.004, 0, 1)[..., None] * 0.9 + np.exp(-d / 0.08)[..., None] * 0.15) * np.array([1, 0.97, 0.85])
+    r1 = ridge(0.45, 0.06, 5)[None]
+    m = yy > r1
+    snowcap = np.clip(1 - (yy - r1) / 0.05, 0, 1) * (np.sin(xx * 90) * 0.5 + 0.5 > 0.3)
+    img[m] = lerp(np.array(mnt), np.array(snow) * 0.9, 0.0)
+    img = np.where(m[..., None], lerp(np.array(mnt) * np.ones((S, S, 3)), np.array(snow) * np.ones((S, S, 3)), snowcap * 0.6), img)
+    r2 = ridge(0.58, 0.03, 4)[None]
+    img = np.where((yy > r2)[..., None], np.array(hill), img)
+    r3 = ridge(0.70, 0.015, 3)[None]
+    sn = (yy > r3)
+    shade = 0.75 + 0.25 * np.clip((yy - r3) / 0.3, 0, 1)
+    img = np.where(sn[..., None], np.array(snow) * shade[..., None], img)
+    # pines (smaller further back), drawn back to front
+    trees = sorted([(g.uniform(0, 1), g.uniform(0.6, 0.98)) for _ in range(38)], key=lambda q: q[1])
+    for (tx, ty) in trees:
+        if 0.35 < tx < 0.62 and ty > 0.8:
+            continue  # leave room for the cabin
+        h = 0.05 + 0.45 * (ty - 0.6) ** 1.2
+        w = h * 0.32
+        inside = (yy < ty) & (yy > ty - h)
+        s = np.clip((ty - yy) / h, 0, 1)
+        tier = (s * 4) % 1
+        half = w * (1 - s) * (0.55 + 0.45 * (1 - tier))
+        tr = inside & (np.abs(xx - tx) < half)
+        col = np.array((0.02, 0.05, 0.035)) if not night else np.array((0.01, 0.015, 0.02))
+        lit = tr & (xx - tx < -half * 0.2) & (tier > 0.7)
+        img[tr] = col
+        img[lit] = np.array(snow) * 0.85
+    # little cabin with a lit window
+    cx_, cy_ = 0.48, 0.86
+    body = (np.abs(xx - cx_) < 0.07) & (yy < cy_) & (yy > cy_ - 0.06)
+    roof = (yy < cy_ - 0.06) & (yy > cy_ - 0.06 - 0.05 * (1 - np.abs(xx - cx_) / 0.09)) & (np.abs(xx - cx_) < 0.09)
+    img[body] = np.array((0.12, 0.05, 0.025))
+    img[roof] = np.array(snow) * 0.95
+    win = (np.abs(xx - cx_ - 0.02) < 0.012) & (np.abs(yy - cy_ + 0.03) < 0.012)
+    img[win] = np.array((1.0, 0.62, 0.22))
+    glow = np.exp(-np.hypot(xx - cx_ - 0.02, yy - cy_ + 0.03) / 0.03) * 0.25
+    img = img + glow[..., None] * np.array((1.0, 0.55, 0.2))
+    return np.clip(img, 0, 1)
+
+
+def _clock_face(S, seed):
+    g = np.random.default_rng(seed)
+    yy, xx = (np.mgrid[0:S, 0:S].astype(np.float64) + 0.5) / S * 2 - 1
+    r = np.hypot(xx, yy)
+    ang = np.arctan2(xx, -yy)  # 0 at 12, clockwise
+    age = fft_noise(S, S, 1.8, seed=seed)
+    img = tint(0.9 + 0.12 * age - 0.18 * r ** 4, (0.74, 0.66, 0.48))
+    ink = np.zeros((S, S))
+    px = 2.0 / S
+    for rr in (0.80, 0.86):
+        ink = np.maximum(ink, np.clip(1 - np.abs(r - rr) / (1.2 * px), 0, 1))
+    for i in range(60):
+        a = i * TAU / 60
+        da = np.abs(((ang - a + math.pi) % TAU) - math.pi) * r
+        w = 2.6 * px if i % 5 == 0 else 1.2 * px
+        ink = np.maximum(ink, ((da < w) & (r > 0.80) & (r < 0.86)).astype(float))
+    # roman numerals, upright towards the rim
+    glyphs = {"I": [((0, 0), (0, 1))], "V": [((-0.3, 1), (0, 0)), ((0, 0), (0.3, 1))],
+              "X": [((-0.3, 0), (0.3, 1)), ((-0.3, 1), (0.3, 0))]}
+    nums = ["XII", "I", "II", "III", "IIII", "V", "VI", "VII", "VIII", "IX", "X", "XI"]
+    gh = 0.15
+    for i, s_ in enumerate(nums):
+        a = i * TAU / 12
+        up = np.array((math.sin(a), -math.cos(a)))
+        rt = np.array((math.cos(a), math.sin(a)))
+        centre = up * 0.63
+        widths = [0.6 if c_ != "I" else 0.25 for c_ in s_]
+        total = sum(widths) * gh
+        xo = -total / 2
+        for c_, wc in zip(s_, widths):
+            gx = xo + wc * gh / 2
+            for (p0, p1) in glyphs[c_]:
+                a0 = centre + rt * (gx + p0[0] * gh) + up * ((p0[1] - 0.5) * gh)
+                a1 = centre + rt * (gx + p1[0] * gh) + up * ((p1[1] - 0.5) * gh)
+                d = a1 - a0
+                t = np.clip(((xx - a0[0]) * d[0] + (yy - a0[1]) * d[1]) / (d @ d), 0, 1)
+                dist = np.hypot(xx - a0[0] - t * d[0], yy - a0[1] - t * d[1])
+                ink = np.maximum(ink, np.clip(1 - (dist - 0.012) / px, 0, 1))
+            for zz in (0.0, 1.0):  # serifs
+                pass
+            xo += wc * gh
+    img = img * (1 - 0.92 * ink[..., None])
+    img = img * (1 - 0.35 * np.clip((r - 0.93) / 0.07, 0, 1))[..., None]
+    return np.clip(img, 0, 1)
+
+
+def prints(S=512, seed=45):
+    """2x2 atlas: [winter print, sepia photo / clock face, night print]. Paper grain, mat, foxing."""
+    paper = 0.93 + 0.07 * fft_noise(S, S, 1.0, seed=seed)
+    yy, xx = np.mgrid[0:S, 0:S].astype(np.float64) / S
+    edge = np.minimum(np.minimum(xx, 1 - xx), np.minimum(yy, 1 - yy))
+    mat_ = np.array((0.70, 0.64, 0.50))
+
+    def matted(img, m=0.08):
+        inner = edge > m
+        out = np.where(inner[..., None], img * paper[..., None], mat_ * paper[..., None])
+        fox = fft_noise(S, S, 2.2, seed=seed + 7)
+        return out * (1 - 0.12 * np.clip((fox - 0.7) / 0.3, 0, 1))[..., None]
+
+    p0 = matted(_landscape(S, seed + 1))
+    lum = _landscape(S, seed + 2) @ np.array((0.3, 0.55, 0.15))
+    grain = fft_noise(S, S, 0.3, seed=seed + 3)
+    sep = tint(np.clip(lum * 1.15 + 0.06 * (grain - 0.5), 0, 1), (1.0, 0.78, 0.52))
+    sep = sep * (1 - 0.35 * np.clip(1 - edge / 0.25, 0, 1) ** 2)[..., None]
+    p1 = np.where((edge > 0.05)[..., None], sep, np.array((0.80, 0.76, 0.66)) * paper[..., None])
+    p2 = _clock_face(S, seed + 4)
+    p3 = matted(_landscape(S, seed + 5, night=True), 0.1)
+    top = np.concatenate([p0, p1], 1)
+    bot = np.concatenate([p2, p3], 1)
+    return dict(albedo=np.concatenate([top, bot], 0))

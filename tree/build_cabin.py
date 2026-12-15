@@ -253,7 +253,22 @@ M = dict(
     glow=mat("Outside_Glow", color=(0, 0, 0), rough=1.0, emit=(1.0, 0.93, 0.80), estr=5.0),
     lampglow=mat("Outside_LampGlow", color=(0, 0, 0), rough=1.0, emit=(1.0, 0.62, 0.30), estr=7.0),
 )
-for k in ("glass", "frost"):
+T_DWOOD = texset("decor_wood", CT.planed_wood(), shrink_n=0, shrink_r=1)
+T_PLAID = texset("plaid", CT.plaid())
+T_WICKER = texset("wicker", CT.wicker())
+PRINTS = save("prints_albedo", CT.prints()["albedo"])
+M.update(
+    dwood=mat("Decor_Wood", tex=T_DWOOD, nstr=0.8, vcol=True),
+    paint=mat("Decor_Paint", rough=0.62, vcol=True, double=True),
+    gloss=mat("Decor_Gloss", rough=0.22, vcol=True),
+    plaid=mat("Decor_Plaid", tex=T_PLAID, nstr=1.0, double=True),
+    wicker=mat("Decor_Wicker", tex=T_WICKER, nstr=1.0),
+    brass=mat("Decor_Brass", color=(0.62, 0.42, 0.17), rough=0.32, metal=1.0),
+    dglass=mat("Decor_Glass", color=(0.85, 0.9, 0.88), rough=0.05, alpha=0.2),
+    print=mat("Decor_Print", tex=dict(albedo=PRINTS), rough=0.6),
+    lamp=mat("Glow_OilLamp", color=(0.0, 0.0, 0.0), rough=1.0, emit=(1.0, 0.62, 0.25), estr=6.0),
+)
+for k in ("glass", "frost", "dglass"):
     M[k].surface_render_method = 'BLENDED'
 
 
@@ -1226,7 +1241,7 @@ for side in (-1, 1):
 rg.build("Rug", M["rug"], smooth=True, recalc=False)
 
 
-def gift(cx, cy, w, d, h, tile, ribbon, rot, k):
+def gift(cx, cy, w, d, h, tile, ribbon, rot, k, z=0.0):
     b = Builder()
     b.box(-w / 2, w / 2, -d / 2, d / 2, 0, h, 1)
     for fi in range(6):  # planar map each face into its atlas tile, ~0.5 m per tile
@@ -1236,7 +1251,7 @@ def gift(cx, cy, w, d, h, tile, ribbon, rot, k):
         for i in ids:
             a, c = b.uv[i]
             b.uv[i] = ((tile % 2) * 0.5 + (0.04 + (a - amin) / 0.5) * 0.5, (1 - tile // 2) * 0.5 + (0.04 + (c - cmin) / 0.5) * 0.5)
-    m = Matrix.Translation((cx, cy, 0)) @ Matrix.Rotation(rot, 4, 'Z')
+    m = Matrix.Translation((cx, cy, z)) @ Matrix.Rotation(rot, 4, 'Z')
     ob = b.build(f"Gift_{k}", M["paper"], smooth=True)
     bevel_object(ob, 0.007, 2, weld=True)
     # soft paper: tiny dents
@@ -1345,6 +1360,563 @@ for i, (sx, m_) in enumerate(((FX0 + 0.08, "knit_r"), (FX1 - 0.38, "knit_g"))):
     mm = Matrix.Translation((sx, FY - 0.24, 1.17))
     add(f"Stocking_{i}", puffy(f"Stocking_{i}", STOCKING, 0.07, M[m_]), mm)
     add(f"StockingCuff_{i}", puffy(f"StockingCuff_{i}", CUFF, 0.085, M["cuff"], bulge_pow=0.35), mm)
+
+# --------------------------------------------------------------------------- detail pass: a lived-in room
+print("decor details", flush=True)
+Mt = Matrix.Translation
+Rx = lambda a: Matrix.Rotation(a, 4, 'X')
+Rz = lambda a: Matrix.Rotation(a, 4, 'Z')
+DB = {k: Builder() for k in ("dwood", "paint", "gloss", "plaid", "wicker", "brass", "dglass", "print", "lamp",
+                             "firewood", "knit_r", "knit_g", "ribbon_red", "ribbon_cream", "iron")}
+WALL_Y = BACK_Y - 0.075  # just in front of the back-wall log crowns (things hang against it)
+FACE = Rx(math.pi / 2)   # lathe axis (+Z) -> toward the room (-Y), local +Y -> up
+
+
+def lathe(prof, sides=16, cols=None, uvs=(1.0, 1.0), rot0=0.0):
+    """Surface of revolution around +Z. prof: [(r, z)] ordered so the outside is on the left (bottom -> top)."""
+    t = Builder()
+    acc = [0.0]
+    for i in range(1, len(prof)):
+        acc.append(acc[-1] + math.hypot(prof[i][0] - prof[i - 1][0], prof[i][1] - prof[i - 1][1]))
+    for i, (r, z) in enumerate(prof):
+        r = max(r, 1e-4)
+        for k in range(sides + 1):
+            a = 2 * math.pi * k / sides + rot0
+            t.v.append(Vector((r * math.cos(a), r * math.sin(a), z)))
+            t.uv.append((k / sides * uvs[0], acc[i] * uvs[1]))
+            t.c.append(cols[i] if cols else (1, 1, 1))
+    S = sides + 1
+    for i in range(len(prof) - 1):
+        for k in range(sides):
+            p = i * S + k
+            t.f.append((p, p + 1, p + S + 1, p + S))
+    return t
+
+
+def tube(pts, r, sides=6, col=None, caps=False):
+    """Swept circle along a polyline (parallel-transport frames). r: float or fn(s)."""
+    t = Builder()
+    pts = [Vector(p) for p in pts]
+    n = len(pts)
+    T0 = (pts[1] - pts[0]).normalized()
+    N = T0.cross(UP if abs(T0.z) < 0.9 else Vector((1, 0, 0))).normalized()
+    for i, p in enumerate(pts):
+        T = (pts[min(i + 1, n - 1)] - pts[max(i - 1, 0)]).normalized()
+        N = (N - T * N.dot(T)).normalized()
+        B = T.cross(N)
+        rr = r(i / (n - 1)) if callable(r) else r
+        for k in range(sides + 1):
+            a = 2 * math.pi * k / sides
+            t.v.append(p + (N * math.cos(a) + B * math.sin(a)) * rr)
+            t.uv.append((i / (n - 1), k / sides))
+            t.c.append(col or (1, 1, 1))
+    S = sides + 1
+    for i in range(n - 1):
+        for k in range(sides):
+            q = i * S + k
+            t.f.append((q, q + 1, q + S + 1, q + S))
+    if caps:
+        for i, flip in ((0, True), (n - 1, False)):
+            c0 = len(t.v)
+            t.v.append(pts[i].copy())
+            t.uv.append((0.5, 0.5))
+            t.c.append(col or (1, 1, 1))
+            for k in range(sides):
+                f = (c0, i * S + k, i * S + k + 1)
+                t.f.append(f if flip else (f[0], f[2], f[1]))
+    return t
+
+
+def leaf(b, p0, d, up, L, W, col, bend=0.3, fold=0.25, tip=None, nl=4):
+    """Pointed leaf / bract: a folded, drooping strip (double-sided material)."""
+    d = Vector(d).normalized()
+    side = d.cross(Vector(up)).normalized()
+    nrm = side.cross(d)
+    o = len(b.v)
+    for i in range(nl + 1):
+        s = i / nl
+        w = W * (math.sin(math.pi * min(s * 0.92 + 0.08, 1.0)) ** 0.75)
+        for tt in (-1, 0, 1):
+            b.v.append(Vector(p0) + d * L * s + side * (tt * w / 2) + nrm * (-bend * L * s * s + fold * abs(tt) * w / 2))
+            b.uv.append((s, tt))
+            c = col if tip is None else tuple(col[q] + (tip[q] - col[q]) * s * s for q in range(3))
+            b.c.append(tuple(x * (1.12 if tt == 0 else 1.0) for x in c))
+    for i in range(nl):
+        for j in range(2):
+            a = o + i * 3 + j
+            b.f.append((a, a + 1, a + 4, a + 3))
+
+
+def basis(x, y, z):
+    return Matrix((x, y, z)).transposed().to_4x4()
+
+
+def pine_cone(b, c, axis, L, R):
+    axis = Vector(axis).normalized()
+    e1 = axis.cross(UP if abs(axis.z) < 0.9 else Vector((1, 0, 0))).normalized()
+    e2 = axis.cross(e1)
+    core = Builder()
+    core.blob((0, 0, L * 0.5), (R * 1.1, R * 1.1, L * 1.0), e=0.8, nu=8, nv=5, col=(0.06, 0.03, 0.015))
+    b.extend(core, Mt(c) @ basis(e1, e2, axis))
+    N = 46
+    for i in range(N):
+        s = (i + 0.5) / N
+        rp = R * (math.sin(math.pi * (0.08 + 0.86 * s)) ** 0.6) * (1.15 - 0.45 * s)
+        ang = i * 2.39996
+        rad = e1 * math.cos(ang) + e2 * math.sin(ang)
+        pos = Vector(c) + axis * (L * s) + rad * rp * 0.55
+        out = (rad * 0.85 - axis * 0.5).normalized()
+        tan = axis.cross(rad).normalized()
+        sz = R * (0.62 - 0.28 * s)
+        tone = 0.8 + 0.4 * rng.random()
+        sc = Builder()
+        sc.blob((sz * 0.5, 0, 0), (sz * 1.05, sz * 0.95, sz * 0.3), e=0.7, nu=6, nv=3,
+                col=lambda w, sz=sz, tone=tone: tuple(tone * (a + (bb - a) * min(max(w.x / sz, 0), 1))
+                                                      for a, bb in ((0.07, 0.30), (0.035, 0.19), (0.015, 0.09))))
+        b.extend(sc, Mt(pos) @ basis(out, tan, out.cross(tan)))
+
+
+def framed(cx, cz, w, h, quad, fw=0.035, depth=0.024, col=(0.42, 0.30, 0.24), m_extra=None, y=None):
+    """Picture frame with a moulded profile, image from the prints atlas quadrant (0 TL, 1 TR, 2 BL, 3 BR)."""
+    fb = Builder()
+    prof = [(0, 0.0), (0, -0.7), (0.12, -1.0), (0.45, -0.88), (0.7, -1.0), (0.88, -0.8), (1.0, -0.45), (1.0, -0.3)]
+    rows, uvs, cols = [], [], []
+    per = 2 * (w + h)
+    for pi_, (o_, dz) in enumerate(prof):
+        o = o_ * fw
+        cr = [(-w / 2 + o, -h / 2 + o), (w / 2 - o, -h / 2 + o), (w / 2 - o, h / 2 - o), (-w / 2 + o, h / 2 - o), (-w / 2 + o, -h / 2 + o)]
+        rows.append([(x, dz * depth, zz) for x, zz in cr])
+        acc_ = [0, w, w + h, 2 * w + h, per]
+        uvs.append([(a / 0.6, pi_ * 0.02) for a in acc_])
+        cols.append([col] * 5)
+    fb.quad_strip(rows, uvs, cols, flip=True)
+    pb = Builder()
+    x0, x1, z0, z1 = -w / 2 + fw, w / 2 - fw, -h / 2 + fw, h / 2 - fw
+    u0, v0 = (quad % 2) * 0.5, 0.5 - (quad // 2) * 0.5
+    for p_, uv_ in (((x0, z0), (u0 + 0.004, v0 + 0.004)), ((x1, z0), (u0 + 0.496, v0 + 0.004)),
+                    ((x1, z1), (u0 + 0.496, v0 + 0.496)), ((x0, z1), (u0 + 0.004, v0 + 0.496))):
+        pb.v.append(Vector((p_[0], -0.3 * depth, p_[1])))
+        pb.uv.append(uv_)
+        pb.c.append((1, 1, 1))
+    pb.f.append((0, 1, 2, 3))
+    m = Mt((cx, WALL_Y if y is None else y, cz)) @ (m_extra or Matrix.Identity(4))
+    DB["dwood"].extend(fb, m)
+    DB["print"].extend(pb, m)
+
+
+# ---- curtains: tartan wool, tied back, on a wooden rod
+CUR_Y, ROD_Z = 2.09, 2.78
+
+
+def curtain(xo, d):
+    ztop, zt, zb = ROD_Z - 0.035, 1.30, 0.60
+    W0, Wt, Wb = 0.66, 0.15, 0.30
+    NU, NV = 40, 44
+    ph = rng.random() * 3
+    rows, uvs = [], []
+    for j in range(NV + 1):
+        z = ztop - (ztop - zb) * j / NV
+        if z >= zt:
+            s = (z - zt) / (ztop - zt)
+            w = Wt + (W0 - Wt) * (1 - (1 - s) ** 1.7)
+        else:
+            s = (zt - z) / (zt - zb)
+            w = Wt + (Wb - Wt) * smoothstep(0, 1, s) ** 0.7
+        comp = 1 - w / W0
+        A = 0.022 + 0.06 * comp
+        bul = 0.04 * math.exp(-((z - zt - 0.12) / 0.17) ** 2)
+        row, uv = [], []
+        for i in range(NU + 1):
+            u = i / NU
+            fold = math.sin(2 * math.pi * 4.5 * u + ph + 0.7 * math.sin(z * 2.3 + u * 4))
+            y = CUR_Y - A * (0.5 + 0.5 * fold) - bul * math.sin(math.pi * u) - 0.004 * noise.noise(Vector((u * 5, z * 4, ph)))
+            sag = 0.012 * (1 - u) * (1 - smoothstep(0.0, 0.08, ztop - z)) * 0  # flat top hangs from rings
+            row.append((xo + d * u * w, y, z + sag))
+            uv.append((u * W0 * 1.8 / 0.3 * d, z / 0.3))
+        rows.append(row)
+        uvs.append(uv)
+    DB["plaid"].quad_strip(rows, uvs, flip=(d < 0))
+    # tie-back: cream band looped round the gathered fabric to a hook in the wall
+    cxb = xo + d * Wt * 0.45
+    pts = []
+    for k in range(25):
+        a = 2 * math.pi * k / 24
+        pts.append((cxb + math.cos(a) * (Wt * 0.55 + 0.02), (CUR_Y + WALL_Y) / 2 - 0.035 + math.sin(a) * 0.115, zt))
+    rows = [[(x, y, z - 0.022) for x, y, z in pts], [(x, y, z + 0.022) for x, y, z in pts]]
+    DB["ribbon_cream"].quad_strip(rows, [[(k / 24, 0) for k in range(25)], [(k / 24, 1) for k in range(25)]])
+    DB["brass"].extend(tube([(xo - d * 0.01, WALL_Y + 0.01, zt), (xo - d * 0.01, WALL_Y - 0.05, zt + 0.01),
+                             (xo - d * 0.01, WALL_Y - 0.06, zt + 0.04)], 0.006, 6))
+    # rings on the rod
+    for k in range(8):
+        xr = xo + d * W0 * (k / 7) * 0.98
+        ring = [(xr, CUR_Y + math.cos(a) * 0.026, ROD_Z + math.sin(a) * 0.026) for a in (2 * math.pi * q / 10 for q in range(11))]
+        DB["brass"].extend(tube(ring, 0.004, 5))
+
+
+curtain(-2.80, 1)
+curtain(-0.30, -1)
+rod = tube([(-3.02, CUR_Y, ROD_Z), (-0.08, CUR_Y, ROD_Z)], 0.017, 10, col=(0.55, 0.36, 0.25), caps=True)
+DB["dwood"].extend(rod)
+for xe in (-3.02, -0.08):
+    DB["dwood"].blob((xe + (-0.025 if xe < -1 else 0.025), CUR_Y, ROD_Z), (0.05, 0.045, 0.045), e=0.9, nu=12, nv=6,
+                     col=(0.5, 0.33, 0.23), uvmode="planar_xz")
+for xb in (-2.90, -0.20):
+    DB["iron"].extend(tube([(xb, WALL_Y + 0.02, ROD_Z - 0.06), (xb, WALL_Y - 0.03, ROD_Z - 0.05), (xb, CUR_Y + 0.005, ROD_Z - 0.03),
+                            (xb, CUR_Y, ROD_Z - 0.018)], 0.007, 6))
+    DB["iron"].box(xb - 0.02, xb + 0.02, WALL_Y, WALL_Y + 0.03, ROD_Z - 0.10, ROD_Z - 0.02)
+
+# ---- Santa's snack on a log-round side table by the window: cookies, milk, cocoa with marshmallows
+STP = Vector((-1.95, 1.45, 0.0))
+st = Builder()
+split_piece(st, Vector((0, 0, 0)), 0.50, 0.2, "round", "pine", 3)
+DB["firewood"].extend(st, Mt(STP) @ Rx(math.pi / 2))
+TZ = 0.505
+cream, red_ = (0.80, 0.77, 0.70), (0.36, 0.02, 0.025)
+plate = lathe([(0, 0.0), (0.065, 0.0), (0.07, 0.004), (0.098, 0.014), (0.102, 0.018), (0.099, 0.019), (0.093, 0.016),
+               (0.068, 0.008), (0, 0.008)], 28,
+              cols=[cream, cream, cream, cream, red_, red_, red_, cream, cream])
+PL = STP + Vector((0.06, -0.05, TZ))
+DB["gloss"].extend(plate, Mt(PL))
+for k, (dx, dy, dz, tilt) in enumerate(((-0.03, -0.02, 0.012, 0.05), (0.035, -0.015, 0.012, -0.04), (0.0, 0.035, 0.012, 0.03),
+                                        (0.005, 0.0, 0.03, 0.12), (-0.01, 0.01, 0.048, -0.1))):
+    ck = Builder()
+    ph_ = rng.random() * 9
+    ck.blob((0, 0, 0), (0.062, 0.062, 0.014), e=0.55, nu=14, nv=5, jitter=0.06, nfreq=40,
+            col=lambda w, ph_=ph_: (lambda n: (0.52 * n, 0.30 * n, 0.11 * n))(
+                (0.85 + 0.25 * noise.noise(w * 90 + Vector((ph_, 0, 0)))) * (1 - 2.5 * max(w.length - 0.022, 0))))
+    for q in range(5):
+        a, rr = rng.random() * 6.3, rng.uniform(0.0, 0.022)
+        ck.blob((math.cos(a) * rr, math.sin(a) * rr, 0.0065), (0.009, 0.008, 0.006), e=0.8, nu=6, nv=3, col=(0.04, 0.018, 0.01))
+    DB["paint"].extend(ck, Mt(PL + Vector((dx, dy, dz))) @ Matrix.Rotation(tilt, 4, 'X') @ Rz(rng.random() * 6))
+GLS = STP + Vector((-0.10, 0.07, TZ))
+DB["dglass"].extend(lathe([(0, 0), (0.031, 0), (0.033, 0.006), (0.036, 0.125), (0.034, 0.126), (0.032, 0.012), (0.0, 0.012)], 18), Mt(GLS))
+DB["gloss"].extend(lathe([(0.031, 0.012), (0.0335, 0.10), (0.0, 0.101)], 18, cols=[(0.86, 0.86, 0.83)] * 3), Mt(GLS))
+MUG = STP + Vector((0.08, 0.10, TZ))
+enam, rim_ = (0.82, 0.79, 0.72), (0.06, 0.08, 0.16)
+DB["gloss"].extend(lathe([(0, 0), (0.037, 0), (0.04, 0.004), (0.04, 0.084), (0.041, 0.088), (0.038, 0.09), (0.036, 0.086), (0.036, 0.07)], 22,
+                         cols=[enam, enam, enam, enam, rim_, rim_, enam, enam]), Mt(MUG))
+DB["gloss"].extend(lathe([(0.036, 0.07), (0.0, 0.072)], 22, cols=[(0.09, 0.04, 0.02)] * 2), Mt(MUG))
+DB["gloss"].extend(tube([(0.038, 0, 0.074), (0.062, 0, 0.07), (0.066, 0, 0.045), (0.058, 0, 0.022), (0.038, 0, 0.018)], 0.006, 6, col=enam),
+                   Mt(MUG) @ Rz(-0.9))
+for q in range(4):
+    a = q * 1.7 + 0.3
+    mm_ = Builder()
+    mm_.blob((0, 0, 0), (0.02, 0.02, 0.017), e=0.35, nu=8, nv=4, col=(0.86, 0.83, 0.76))
+    DB["paint"].extend(mm_, Mt(MUG + Vector((math.cos(a) * 0.016, math.sin(a) * 0.016, 0.076))) @ Rz(a) @ Rx(0.3 * (q % 2)))
+
+# ---- wicker basket with rolled knit blankets and pine cones
+BK = Vector((-2.62, 1.62, 0.0))
+bprof = [(0.0, 0.0), (0.17, 0.0), (0.175, 0.01), (0.21, 0.28), (0.202, 0.285), (0.17, 0.02), (0.0, 0.025)]
+DB["wicker"].extend(lathe(bprof, 28, uvs=(5.0, 1 / 0.3)), Mt(BK))
+DB["wicker"].extend(tube([(math.cos(a) * 0.212, math.sin(a) * 0.212, 0.285) for a in (2 * math.pi * k / 28 for k in range(29))],
+                         0.016, 8), Mt(BK))
+for h_ in (0.08, 0.17):  # two binding bands
+    rb_ = 0.175 + 0.035 * (h_ - 0.01) / 0.27 + 0.004
+    DB["wicker"].extend(tube([(math.cos(a) * rb_, math.sin(a) * rb_, h_) for a in (2 * math.pi * k / 28 for k in range(29))], 0.008, 6), Mt(BK))
+# a knitted throw stuffed in, one corner spilling over the front rim
+DB["knit_r"].blob(BK + Vector((0, 0, 0.27)), (0.40, 0.40, 0.17), e=0.75, nu=22, nv=8, jitter=0.10, nfreq=7,
+                  uvmode="planar_xy", uvs=3.0)
+rows, uvs = [], []
+for j in range(8):
+    t_ = j / 7
+    row, uv = [], []
+    for i in range(15):
+        a = -math.pi / 2 - 0.15 + (i / 14 - 0.5) * 1.3
+        hem = 0.13 + 0.035 * math.sin(i * 0.9 + 1.0) + 0.06 * abs(i / 14 - 0.5)
+        if t_ < 0.35:
+            q = t_ / 0.35
+            r_, z_ = 0.16 + 0.075 * q, 0.33 - 0.025 * q * q
+        else:
+            q = (t_ - 0.35) / 0.65
+            z_ = 0.305 - (0.305 - hem) * q
+            r_ = 0.175 + 0.035 * (z_ - 0.01) / 0.27 + 0.02 + 0.012 * math.sin(i * 1.3) * q
+        row.append(BK + Vector((math.cos(a) * r_, math.sin(a) * r_, z_)))
+        uv.append((a * 0.23 / 0.33, t_ * 0.28 / 0.33))
+    rows.append(row)
+    uvs.append(uv)
+DB["knit_r"].quad_strip(rows, uvs)
+M["knit_r"].use_backface_culling = False
+pine_cone(DB["paint"], BK + Vector((0.02, 0.08, 0.40)), (0.6, -0.3, 0.2), 0.09, 0.03)
+pine_cone(DB["paint"], BK + Vector((-0.12, 0.0, 0.38)), (-0.2, -0.8, 0.15), 0.085, 0.028)
+
+# ---- a child's wooden sled leaning on the back wall in the corner
+sl = Builder()
+for xr in (-0.15, 0.15):
+    pts = [(xr, y_, 0.015) for y_ in (0.0, 0.25, 0.5, 0.7)] + \
+          [(xr, 0.7 + 0.12 * math.sin(a), 0.015 + 0.12 * (1 - math.cos(a))) for a in (0.5, 1.0, 1.5, 2.0, 2.5, 3.0)] + [(xr, 0.66, 0.21)]
+    DB_t = tube(pts, 0.011, 6, col=(0.30, 0.025, 0.02))
+    sl.extend(DB_t)
+slw = Builder()
+for xr in (-0.15, 0.15):
+    for yk in (0.1, 0.4, 0.68):
+        slw.box(xr - 0.012, xr + 0.012, yk - 0.02, yk + 0.02, 0.02, 0.105, 2.0, col=(0.30, 0.04, 0.03))
+for k, xs_ in enumerate((-0.135, -0.045, 0.045, 0.135)):
+    tone = rng.uniform(0.85, 1.05)
+    slw.box(xs_ - 0.04, xs_ + 0.04, 0.0, 0.80, 0.105, 0.122, (1.2, 1.2), col=(tone, tone * 0.92, tone * 0.85), uvoff=(rng.random(), k * 0.25))
+for yk in (0.1, 0.4):
+    slw.box(-0.18, 0.18, yk - 0.025, yk + 0.025, 0.09, 0.105, 2.0, col=(0.75, 0.6, 0.5))
+slw.box(-0.21, 0.21, 0.66, 0.71, 0.122, 0.142, 2.0, col=(0.55, 0.38, 0.28))
+SLM = Mt((-3.15, WALL_Y - 0.25, 0.012)) @ Rz(0.06) @ Rx(math.radians(74))
+DB["paint"].extend(sl, SLM)
+DB["dwood"].extend(slw, SLM)
+DB["paint"].extend(tube([(-0.2, 0.69, 0.14), (-0.14, 0.82, 0.12), (0.0, 0.86, 0.1), (0.14, 0.82, 0.12), (0.2, 0.69, 0.14)], 0.006, 5,
+                        col=(0.55, 0.47, 0.33)), SLM)
+
+# ---- poinsettia in a terracotta pot on the hearth's left end
+PP = Vector((0.88, 1.62, HEARTH_Z))
+tc, tcl = (0.32, 0.12, 0.055), (0.40, 0.17, 0.08)
+DB["paint"].extend(lathe([(0, 0), (0.058, 0), (0.062, 0.006), (0.082, 0.112), (0.093, 0.114), (0.096, 0.14), (0.09, 0.142),
+                          (0.086, 0.125), (0.084, 0.12), (0.0, 0.123)], 20,
+                         cols=[tc, tc, tc, tc, tcl, tcl, tcl, tc, (0.04, 0.025, 0.015), (0.04, 0.025, 0.015)]), Mt(PP))
+DB["ribbon_red"].extend(lathe([(0.0852, 0.085), (0.0875, 0.10), (0.0886, 0.105)], 24), Mt(PP))
+GREEN, GTIP = (0.025, 0.075, 0.025), (0.04, 0.10, 0.03)
+BR, BTIP = (0.40, 0.012, 0.018), (0.30, 0.008, 0.012)
+for k in range(9):
+    a = k * 2 * math.pi / 9 + 0.2
+    dvec = Vector((math.cos(a), math.sin(a), 0.25))
+    leaf(DB["paint"], PP + Vector((0, 0, 0.15)), dvec, UP, 0.15, 0.07, GREEN, bend=0.35, tip=GTIP)
+for hc, sc_ in ((Vector((0.0, 0.0, 0.27)), 1.0), (Vector((0.07, 0.035, 0.22)), 0.8), (Vector((-0.06, 0.06, 0.215)), 0.75),
+                (Vector((-0.02, -0.07, 0.21)), 0.7)):
+    hcw = PP + hc
+    DB["paint"].extend(tube([PP + Vector((0, 0, 0.12)), PP + hc * 0.5 + Vector((0, 0, 0.03)), hcw], 0.004, 5, col=(0.05, 0.1, 0.03)))
+    r0 = rng.random() * 6
+    for k in range(7):
+        a = r0 + k * 2 * math.pi / 7
+        leaf(DB["paint"], hcw, Vector((math.cos(a), math.sin(a), 0.35)), UP, 0.11 * sc_, 0.05 * sc_, BR, bend=0.3, tip=BTIP)
+    for k in range(6):
+        a = r0 + (k + 0.5) * 2 * math.pi / 6
+        leaf(DB["paint"], hcw + Vector((0, 0, 0.006)), Vector((math.cos(a), math.sin(a), 0.9)), UP, 0.06 * sc_, 0.032 * sc_, BR,
+             bend=0.15, tip=(0.45, 0.02, 0.025))
+    for k in range(6):
+        a = k * 1.05
+        DB["paint"].blob(hcw + Vector((math.cos(a) * 0.008, math.sin(a) * 0.008, 0.012)), (0.007, 0.007, 0.008), e=0.8, nu=6, nv=3,
+                         col=(0.42, 0.36, 0.03) if k % 2 else (0.15, 0.22, 0.03))
+
+# ---- mantel: a framed photo and a little nutcracker (candles + garland come from the site)
+framed(1.56, MANTEL_TOP + 0.105, 0.17, 0.21, 1, fw=0.022, depth=0.016, col=(0.25, 0.17, 0.13), y=FY - 0.05,
+       m_extra=Rx(-0.17) @ Mt((0, 0, 0)))
+NC = Vector((2.07, FY - 0.07, MANTEL_TOP))
+blk, wht, redj, gold, skin = (0.015, 0.015, 0.018), (0.78, 0.76, 0.70), (0.40, 0.02, 0.03), (0.62, 0.44, 0.12), (0.62, 0.42, 0.30)
+nprof = [((0, 0), blk), ((0.042, 0), blk), ((0.042, 0.016), blk), ((0.03, 0.02), blk), ((0.024, 0.022), blk), ((0.023, 0.05), blk),
+         ((0.023, 0.05), wht), ((0.021, 0.09), wht), ((0.03, 0.095), redj), ((0.033, 0.145), redj), ((0.034, 0.146), gold),
+         ((0.034, 0.158), gold), ((0.032, 0.159), redj), ((0.029, 0.18), redj), ((0.016, 0.19), redj), ((0.019, 0.192), skin),
+         ((0.021, 0.215), skin), ((0.022, 0.217), blk), ((0.023, 0.262), blk), ((0.024, 0.264), gold), ((0.024, 0.272), gold),
+         ((0.0, 0.275), gold)]
+DB["gloss"].extend(lathe([p for p, _ in nprof], 16, cols=[c for _, c in nprof]), Mt(NC))
+for sx_ in (-1, 1):
+    DB["gloss"].extend(tube([(sx_ * 0.034, 0.0, 0.178), (sx_ * 0.042, -0.006, 0.15), (sx_ * 0.04, -0.012, 0.118)], 0.009, 6, col=redj,
+                            caps=True), Mt(NC))
+    DB["gloss"].blob(NC + Vector((sx_ * 0.04, -0.013, 0.11)), (0.014, 0.014, 0.014), e=1, nu=8, nv=4, col=wht)
+DB["gloss"].blob(NC + Vector((0, -0.016, 0.197)), (0.034, 0.016, 0.03), e=0.8, nu=10, nv=5, col=(0.86, 0.85, 0.80))
+DB["gloss"].blob(NC + Vector((0, -0.022, 0.207)), (0.008, 0.008, 0.008), e=1, nu=6, nv=4, col=(0.7, 0.35, 0.25))
+DB["gloss"].blob(NC + Vector((0, 0, 0.28)), (0.01, 0.01, 0.016), e=1, nu=6, nv=4, col=gold)
+
+# ---- schoolhouse clock between the window and the chimney
+CK = Vector((0.40, WALL_Y, 2.56))
+walnut = (0.55, 0.36, 0.26)
+head = lathe([(0.0, 0.0), (0.205, 0.0), (0.205, 0.05), (0.195, 0.062), (0.17, 0.066), (0.16, 0.062), (0.0, 0.062)], 8,
+             cols=[walnut] * 7, uvs=(3.0, 3.0), rot0=math.pi / 8)
+DB["dwood"].extend(head, Mt(CK) @ FACE)
+DB["brass"].extend(lathe([(0.15, 0.062), (0.158, 0.066), (0.158, 0.078), (0.148, 0.083), (0.139, 0.078)], 40), Mt(CK) @ FACE)
+fb_ = Builder()
+o = 0
+fb_.v.append(Vector((0, 0, 0.071)))
+fb_.uv.append((0.25, 0.25))
+fb_.c.append((1, 1, 1))
+for k in range(40):
+    a = 2 * math.pi * k / 40
+    fb_.v.append(Vector((math.cos(a) * 0.141, math.sin(a) * 0.141, 0.071)))
+    fb_.uv.append((0.25 + math.cos(a) * 0.249, 0.25 + math.sin(a) * 0.249))
+    fb_.c.append((1, 1, 1))
+for k in range(40):
+    fb_.f.append((0, 1 + k, 1 + (k + 1) % 40))
+DB["print"].extend(fb_, Mt(CK) @ FACE)
+for ang, L_h, w_h in ((math.radians(304), 0.072, 0.009), (math.radians(48), 0.112, 0.006)):
+    hb = Builder()
+    hb.box(-w_h / 2, w_h / 2, -0.02, L_h, 0.072, 0.075)
+    hb.blob((0, L_h * 0.72, 0.0735), (w_h * 2.2, w_h * 2.6, 0.003), e=1, nu=8, nv=2)
+    DB["iron"].extend(hb, Mt(CK) @ FACE @ Rz(-ang))
+DB["brass"].blob(CK + Vector((0, -0.078, 0)), (0.014, 0.008, 0.014), e=1, nu=8, nv=4)
+db_ = Builder()
+db_.box(-0.125, 0.125, -0.42, -0.17, 0.0, 0.06, 2.0, col=walnut, vert=True)
+db_.box(-0.075, 0.075, -0.46, -0.42, 0.005, 0.05, 2.0, col=walnut)
+db_.box(-0.135, 0.135, -0.18, -0.16, 0.0, 0.066, 2.0, col=(0.45, 0.3, 0.22))
+DB["dwood"].extend(db_, Mt(CK) @ FACE)
+win_ = Builder()
+win_.box(-0.072, 0.072, -0.39, -0.22, 0.0, 0.0605, 1.0, col=(0.02, 0.015, 0.012))
+DB["paint"].extend(win_, Mt(CK) @ FACE)
+DB["brass"].extend(lathe([(0.0, 0.0), (0.034, 0.0), (0.036, 0.004), (0.034, 0.008), (0.0, 0.008)], 20), Mt(CK) @ FACE @ Mt((0, -0.34, 0.058)))
+DB["brass"].box(-0.004, 0.004, -0.34, -0.2, 0.058, 0.061)
+DB["brass"].v[-24:] = [Mt(CK) @ FACE @ p for p in DB["brass"].v[-24:]]
+
+# ---- wall oil lamps (sconces) with tin reflectors: the flames are 'Glow_OilLamp'
+SCONCES = [Vector((-3.08, WALL_Y, 1.42)), Vector((2.93, WALL_Y, 1.50))]
+for i, SC in enumerate(SCONCES):
+    LA = SC + Vector((0, -0.13, -0.04))
+    DB["brass"].extend(lathe([(0.0, 0.0), (0.05, 0.0), (0.052, 0.006), (0.044, 0.012), (0.0, 0.013)], 20), Mt(SC + Vector((0, 0, -0.03))) @ FACE)
+    DB["brass"].extend(lathe([(0.0, 0.0), (0.09, 0.0), (0.095, 0.03), (0.091, 0.032), (0.086, 0.004), (0.0, 0.006)], 28),
+                       Mt(SC + Vector((0, -0.005, 0.12))) @ FACE)
+    DB["brass"].extend(tube([SC + Vector((0, -0.005, -0.03)), SC + Vector((0, -0.06, -0.06)), SC + Vector((0, -0.11, -0.065)),
+                             LA + Vector((0, 0.0, -0.025))], 0.007, 6))
+    DB["brass"].extend(lathe([(0.03, -0.025), (0.05, -0.006), (0.052, 0.0), (0.046, 0.0), (0.03, -0.018)], 18), Mt(LA))
+    DB["dglass"].extend(lathe([(0.0, -0.022), (0.026, -0.02), (0.045, 0.004), (0.046, 0.03), (0.03, 0.052), (0.018, 0.06)], 18), Mt(LA))
+    DB["gloss"].extend(lathe([(0.0, -0.018), (0.024, -0.016), (0.041, 0.004), (0.041, 0.012), (0.0, 0.013)], 16,
+                             cols=[(0.30, 0.14, 0.03)] * 5), Mt(LA))
+    DB["brass"].extend(lathe([(0.017, 0.058), (0.024, 0.06), (0.026, 0.078), (0.031, 0.083), (0.031, 0.09), (0.024, 0.092)], 18), Mt(LA))
+    DB["dglass"].extend(lathe([(0.026, 0.09), (0.03, 0.1), (0.043, 0.14), (0.041, 0.17), (0.025, 0.2), (0.022, 0.25), (0.024, 0.255)], 20),
+                        Mt(LA))
+    DB["lamp"].blob(LA + Vector((0, 0, 0.128)), (0.014, 0.014, 0.042), e=1.0, nu=10, nv=6)
+    DB["brass"].cyl(LA + Vector((0, 0, 0.09)), LA + Vector((0, 0, 0.107)), 0.004, 6)
+    anchor(f"Anchor_Sconce_{i}", LA + Vector((0, 0, 0.13)))
+
+# ---- wall shelf right of the chimney: jars, books, an enamel mug, a bundle of drying herbs; a print above
+SH0, SH1, SHZ = 3.08, 3.66, 1.53
+shb = Builder()
+shb.box(SH0, SH1, WALL_Y - 0.19, WALL_Y, SHZ, SHZ + 0.028, (1 / 0.8, 1 / 0.8), col=(0.62, 0.45, 0.34))
+for xb in (SH0 + 0.07, SH1 - 0.07):
+    shb.box(xb - 0.013, xb + 0.013, WALL_Y - 0.03, WALL_Y, SHZ - 0.2, SHZ, 2.0, col=(0.55, 0.4, 0.3), vert=True)
+DB["dwood"].extend(shb)
+for xb in (SH0 + 0.07, SH1 - 0.07):
+    DB["dwood"].extend(tube([(xb, WALL_Y - 0.03, SHZ - 0.17), (xb, WALL_Y - 0.15, SHZ - 0.005)], 0.011, 6, col=(0.55, 0.4, 0.3)))
+ST = SHZ + 0.028
+for (xj, yj, rj, hj, fill, fillc, lid) in ((3.16, WALL_Y - 0.1, 0.042, 0.13, 0.09, (0.30, 0.02, 0.03), "cloth"),
+                                           (3.265, WALL_Y - 0.09, 0.046, 0.17, 0.14, (0.16, 0.08, 0.035), "brass"),
+                                           (3.365, WALL_Y - 0.1, 0.037, 0.11, 0.07, (0.70, 0.64, 0.52), "brass")):
+    J = Vector((xj, yj, ST))
+    DB["dglass"].extend(lathe([(0.0, 0.0), (rj - 0.004, 0.0), (rj, 0.006), (rj, hj - 0.022), (rj - 0.008, hj - 0.012), (rj - 0.008, hj)], 18), Mt(J))
+    DB["paint"].extend(lathe([(0.0, 0.003), (rj - 0.005, 0.003), (rj - 0.004, fill), (0.0, fill + 0.006)], 16, cols=[fillc] * 4), Mt(J))
+    if lid == "cloth":
+        DB["plaid"].extend(lathe([(rj + 0.014, hj - 0.03), (rj + 0.003, hj - 0.012), (rj - 0.004, hj + 0.004), (rj - 0.012, hj + 0.012),
+                                  (0.0, hj + 0.016)], 12, uvs=(1.0, 3.0)), Mt(J))
+        DB["paint"].extend(lathe([(rj - 0.006, hj - 0.016), (rj - 0.005, hj - 0.008)], 16, cols=[(0.55, 0.47, 0.33)] * 2), Mt(J))
+    else:
+        DB["brass"].extend(lathe([(rj - 0.008, hj - 0.002), (rj - 0.006, hj + 0.012), (rj - 0.01, hj + 0.016), (0.0, hj + 0.016)], 18), Mt(J))
+MG = Vector((3.46, WALL_Y - 0.1, ST))
+DB["gloss"].extend(lathe([(0, 0), (0.037, 0), (0.04, 0.004), (0.04, 0.084), (0.041, 0.088), (0.038, 0.09), (0.036, 0.086), (0.0, 0.08)], 20,
+                         cols=[(0.08, 0.12, 0.24)] * 4 + [(0.82, 0.8, 0.74)] * 2 + [(0.08, 0.12, 0.24)] * 2), Mt(MG))
+DB["gloss"].extend(tube([(0.038, 0, 0.074), (0.062, 0, 0.07), (0.066, 0, 0.045), (0.058, 0, 0.022), (0.038, 0, 0.018)], 0.006, 6,
+                        col=(0.08, 0.12, 0.24)), Mt(MG) @ Rz(-2.4))
+bx = 3.52
+for k, (tk, hb_, dp, cc) in enumerate(((0.034, 0.21, 0.15, (0.30, 0.03, 0.03)), (0.028, 0.19, 0.14, (0.04, 0.12, 0.06)),
+                                        (0.042, 0.22, 0.15, (0.20, 0.11, 0.05)), (0.03, 0.18, 0.13, (0.05, 0.06, 0.14)))):
+    bkk = Builder()
+    bkk.box(0, tk, -dp, 0, 0, hb_, 1.0, col=cc)
+    bkk.box(0.003, tk - 0.003, -dp + 0.006, -0.003, 0.004, hb_ + 0.001, 1.0, col=(0.70, 0.64, 0.50))
+    for zb_ in (0.03, hb_ - 0.04):
+        bkk.box(-0.0005, tk + 0.0005, -dp - 0.0012, -dp + 0.01, zb_, zb_ + 0.008, 1.0, col=(0.55, 0.40, 0.12))
+    lean = -0.22 if k == 3 else 0.0
+    DB["paint"].extend(bkk, Mt((bx, WALL_Y - 0.01, ST)) @ Matrix.Rotation(lean, 4, 'Y'))
+    bx += tk + 0.002 if k < 2 else tk + 0.045
+# drying herbs (rosemary + lavender) hanging under the shelf on twine
+HB = Vector((3.36, WALL_Y - 0.09, SHZ))
+DB["paint"].extend(tube([HB, HB + Vector((0, 0, -0.06))], 0.003, 4, col=(0.55, 0.47, 0.33)))
+for k in range(16):
+    a = rng.random() * 6.3
+    spread = rng.uniform(0.02, 0.07)
+    top = HB + Vector((0, 0, -0.06))
+    end = top + Vector((math.cos(a) * spread, math.sin(a) * spread * 0.6, -rng.uniform(0.17, 0.24)))
+    lav = k % 3 == 0
+    DB["paint"].extend(tube([top, top.lerp(end, 0.5) + Vector((0, 0, 0.005)), end], 0.0025, 4, col=(0.12, 0.13, 0.06)))
+    for q in range(6 if not lav else 4):
+        t_ = 0.35 + 0.65 * q / 6
+        pq = top.lerp(end, t_)
+        if lav:
+            DB["paint"].blob(pq, (0.009, 0.009, 0.02), e=0.9, nu=6, nv=3, col=(0.16, 0.10, 0.22))
+        else:
+            for sgn in (-1, 1):
+                leaf(DB["paint"], pq, (sgn * math.cos(a + 1.2), sgn * math.sin(a + 1.2), -0.6), UP, 0.035, 0.007, (0.10, 0.14, 0.07),
+                     bend=0.1, fold=0.3, nl=2)
+DB["ribbon_cream"].extend(tube([HB + Vector((0.012 * math.cos(a), 0.012 * math.sin(a), -0.065)) for a in
+                                (2 * math.pi * k / 8 for k in range(9))], 0.004, 4))
+framed(3.37, 2.17, 0.42, 0.34, 0, fw=0.036, depth=0.026, m_extra=Matrix.Rotation(0.012, 4, 'Y'))
+framed(-3.09, 2.12, 0.32, 0.39, 3, fw=0.032, depth=0.024, col=(0.32, 0.22, 0.17), m_extra=Matrix.Rotation(-0.015, 4, 'Y'))
+
+# ---- window sill: a snow globe and two pine cones
+SG = Vector((-1.0, 2.30, Z0))
+DB["dwood"].extend(lathe([(0.0, 0.0), (0.052, 0.0), (0.052, 0.024), (0.047, 0.032), (0.04, 0.036), (0.0, 0.036)], 20,
+                         cols=[(0.35, 0.22, 0.16)] * 6, uvs=(2, 2)), Mt(SG))
+sph = [(math.sin(t_) * 0.05, 0.08 - math.cos(t_) * 0.05) for t_ in np.linspace(0.75, math.pi, 10)]
+DB["dglass"].extend(lathe(sph, 24), Mt(SG))
+DB["paint"].extend(lathe([(0.039, 0.036), (0.03, 0.05), (0.0, 0.055)], 16, cols=[(0.85, 0.87, 0.9)] * 3), Mt(SG))
+DB["paint"].extend(lathe([(0.016, 0.05), (0.0, 0.11)], 10, cols=[(0.02, 0.08, 0.035), (0.05, 0.12, 0.05)]), Mt(SG))
+pine_cone(DB["paint"], Vector((-1.30, 2.31, Z0 + 0.028)), (0.9, 0.3, 0.05), 0.09, 0.03)
+pine_cone(DB["paint"], Vector((-1.44, 2.25, Z0 + 0.026)), (0.3, -0.9, 0.1), 0.08, 0.028)
+
+# ---- mistletoe hanging from the middle beam on a red ribbon
+MT = Vector((0.85, -0.2, CEIL - 0.27 - 0.1))  # ribbon starts hidden in the beam
+DB["ribbon_red"].quad_strip([[MT + Vector((-0.012, 0, 0.12)), MT + Vector((0.012, 0, 0.12))],
+                             [MT + Vector((-0.012, 0, -0.3)), MT + Vector((0.012, 0, -0.3))]], [[(0, 0), (1, 0)], [(0, 1), (1, 1)]])
+for s_ in (-1, 1):
+    rows = []
+    for q in range(13):
+        a = 2 * math.pi * q / 12
+        c_ = MT + Vector((s_ * (0.035 + math.cos(a) * 0.035), 0, -0.3 + 0.022 + math.sin(a) * 0.022))
+        rows.append([c_ - Vector((0, 0.01, 0)), c_ + Vector((0, 0.01, 0))])
+    DB["ribbon_red"].quad_strip(rows, [[(0, 0), (1, 0)]] * 13)
+    DB["ribbon_red"].quad_strip([[MT + Vector((s_ * 0.005, 0, -0.3)) + Vector((-0.009, 0, 0)), MT + Vector((s_ * 0.005, 0, -0.3)) + Vector((0.009, 0, 0))],
+                                 [MT + Vector((s_ * 0.04, -0.01, -0.39)) + Vector((-0.009, 0, 0)), MT + Vector((s_ * 0.04, -0.01, -0.39)) + Vector((0.009, 0, 0))]],
+                                [[(0, 0), (1, 0)], [(0, 1), (1, 1)]])
+DB["ribbon_red"].blob(MT + Vector((0, 0, -0.30)), (0.022, 0.02, 0.02), e=0.6, nu=8, nv=4)
+MC = MT + Vector((0, 0, -0.33))
+for k in range(18):
+    a = k * 2.39996
+    el = rng.uniform(-0.9, 0.2)
+    dv = Vector((math.cos(a) * math.cos(el), math.sin(a) * math.cos(el), math.sin(el)))
+    base_ = MC + dv * 0.045
+    DB["paint"].extend(tube([MC, base_], 0.0025, 4, col=(0.17, 0.2, 0.06)))
+    for sgn in (-0.5, 0.5):
+        leaf(DB["paint"], base_, dv + Vector((math.cos(a + sgn * 2), math.sin(a + sgn * 2), 0)) * 0.5, UP, 0.085, 0.024,
+             (0.16, 0.20, 0.05), bend=0.1, fold=0.2, tip=(0.20, 0.24, 0.06), nl=3)
+    if k % 2 == 0:
+        DB["gloss"].blob(base_ + Vector((0, 0, -0.004)), (0.011, 0.011, 0.011), e=1, nu=8, nv=4, col=(0.82, 0.84, 0.78))
+
+# ---- hearth: two birch logs waiting by the fire
+for (bx_, by_, L_b, R_b, kind_b) in ((2.08, 1.53, 0.40, 0.05, "round"), (2.10, 1.635, 0.38, 0.045, "round")):
+    lg_ = Builder()
+    split_piece(lg_, Vector((0, 0, 0)), L_b, R_b, kind_b, "birch", rng.randrange(8))
+    DB["firewood"].extend(lg_, Mt((bx_, by_, HEARTH_Z + R_b - 0.008)) @ Rz(-math.pi / 2 + rng.uniform(-0.1, 0.1)))
+
+# ---- peg rail on the right wall: a long knitted scarf and a bobble hat
+WX = ROOM_X - 0.065
+pr = Builder()
+pr.box(WX - 0.022, WX, 0.5, 1.5, 1.58, 1.68, (1.2, 1.2), col=(0.6, 0.43, 0.32))
+DB["dwood"].extend(pr)
+for yp in (0.72, 1.0, 1.28):
+    DB["dwood"].extend(tube([(WX - 0.02, yp, 1.63), (WX - 0.1, yp, 1.645)], 0.012, 8, col=(0.5, 0.35, 0.25), caps=True))
+    DB["dwood"].blob((WX - 0.105, yp, 1.646), (0.016, 0.03, 0.03), e=0.9, nu=8, nv=4, col=(0.5, 0.35, 0.25), uvmode="planar_yz")
+rows, uvs = [], []
+path = [(WX - 0.015, 1.44), (WX - 0.035, 1.6), (WX - 0.075, 1.665), (WX - 0.115, 1.64), (WX - 0.13, 1.5), (WX - 0.125, 1.25),
+        (WX - 0.12, 1.0), (WX - 0.115, 0.86)]
+acc_ = 0.0
+for j, (xq, zq) in enumerate(path):
+    if j:
+        acc_ += math.hypot(xq - path[j - 1][0], zq - path[j - 1][1])
+    wv = 0.012 * math.sin(j * 1.3)
+    rows.append([(xq + wv, 1.0 - 0.075 + 0.01 * math.sin(j), zq), (xq + 0.006, 1.0, zq + 0.004), (xq - wv, 1.0 + 0.075, zq)])
+    uvs.append([(acc_ / 0.3, 0.0), (acc_ / 0.3, 0.25), (acc_ / 0.3, 0.5)])
+DB["knit_g"].quad_strip(rows, uvs)
+M["knit_g"].use_backface_culling = False
+for k in range(9):  # fringe
+    yk = 1.0 - 0.07 + 0.14 * k / 8
+    DB["ribbon_cream"].extend(tube([(WX - 0.115, yk, 0.86), (WX - 0.112, yk + 0.004, 0.80)], 0.004, 4))
+hat = lathe([(0.0, -0.002), (0.095, 0.0), (0.098, 0.07), (0.092, 0.1), (0.075, 0.16), (0.045, 0.2), (0.0, 0.215)], 18, uvs=(2.0, 3.0))
+HM = Mt((WX - 0.105, 1.28, 1.52)) @ Matrix.Rotation(math.radians(160), 4, 'Y') @ Rx(0.15)
+DB["knit_r"].extend(hat, HM)
+DB["paint"].blob(HM @ Vector((0, 0, 0.225)), (0.075, 0.075, 0.07), e=0.9, nu=10, nv=6, jitter=0.25, nfreq=60, col=(0.78, 0.74, 0.66))
+
+# ---- more gifts round the tree (different sizes, a stacked pair)
+for k, (gx, gy, w, d, h, tile, rib, rot, gz) in enumerate(((-1.50, 0.70, 0.32, 0.26, 0.24, 2, "ribbon_gold", 0.4, 0.0),
+                                                           (-1.49, 0.69, 0.20, 0.17, 0.12, 1, "ribbon_red", 0.75, 0.243),
+                                                           (0.30, 0.95, 0.28, 0.24, 0.30, 3, "ribbon_cream", -0.3, 0.0),
+                                                           (0.62, 0.50, 0.18, 0.18, 0.10, 0, "ribbon_red", 0.2, 0.0),
+                                                           (0.40, 0.0, 0.14, 0.14, 0.10, 2, "ribbon_gold", -0.5, 0.263))):
+    gift(gx, gy, w, d, h, tile, rib, rot, 10 + k, z=gz)
+
+for key, b_ in DB.items():
+    if b_.v:
+        nm = {"dwood": "Decor_Wood", "paint": "Decor_Paint", "gloss": "Decor_Gloss", "plaid": "Decor_Plaid", "wicker": "Decor_Wicker",
+              "brass": "Decor_Brass", "dglass": "Decor_Glass", "print": "Decor_Print", "lamp": "Glow_OilLamp"}.get(key, "Decor_" + key)
+        b_.build(nm, M[key], smooth=True, cols=key in ("dwood", "paint", "gloss", "firewood"))
 
 # --------------------------------------------------------------------------- anchors
 anchor("Anchor_Tree", TREE_POS)

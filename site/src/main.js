@@ -4,6 +4,8 @@
 import './tokens.css';
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
+import { createWindowFinale, T as FT } from './finale.js';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
@@ -80,14 +82,14 @@ addEventListener('resize', () => {
 
 // ------------------------------------------------------------------ loading (real byte progress)
 const ASSETS = [  // [url, approx bytes for weighting before Content-Length arrives, label]
-  ['/models/cabin.glb', 6.8e6, 'building the cabin'],
+  ['/models/cabin.glb', 8.3e6, 'building the cabin'],
   ['/models/ikons_christmas_tree.glb', 2.65e6, 'raising the tree'],
   ['/models/ikons_wish_ornaments.glb', 1.3e6, 'unpacking ornaments'],
   ['/models/props.glb', 2.6e6, 'waking the dog (gently)'],
 ];
 const got = ASSETS.map(() => 0), tot = ASSETS.map(a => a[1]);
 const report = (i) => loader.progress(0.92 * got.reduce((s, v) => s + v, 0) / tot.reduce((s, v) => s + v, 0), ASSETS[i][2]);
-const gltfLoader = new GLTFLoader();
+const gltfLoader = new GLTFLoader().setMeshoptDecoder(MeshoptDecoder);  // santa.glb is meshopt-compressed
 const loadGLB = (i) => new Promise((res, rej) => gltfLoader.load(ASSETS[i][0], res, (e) => {
   if (e.total) tot[i] = e.total;
   got[i] = e.loaded;
@@ -111,6 +113,7 @@ cabin.traverse(o => {
   const m = o.material;
   m.envMapIntensity = 0.22;  // the room is lit by fire + tree; reflections stay for glossy things only
   if (m.name === 'Embers') m.emissiveIntensity = 3.2;
+  if (m.name.startsWith('Glow_')) m.emissiveIntensity = 9;  // oil-lamp flames
   if (m.name === 'WindowGlass' || m.name === 'Frost') o.renderOrder = 2;
   if (/Outside_/.test(o.name)) m.fog = false;
   if (o.name === 'Outside_Trees') m.alphaToCoverage = true;  // soft cut-out edges on the forest cards
@@ -121,7 +124,15 @@ const treeRoot = tree.getObjectByName('IKONS_ChristmasTree');
 tree.position.copy(anchor('Anchor_Tree'));
 scene.add(tree);
 tree.traverse(o => { if (o.isMesh && o.material.alphaTest > 0) o.material.alphaToCoverage = true; });
-const starMat = tree.getObjectByName('Star').material;
+const starMats = [];  // the topper is a small assembly (gold frame, amber core, crystal, rays): glow them together
+tree.getObjectByName('Star').traverse(o => { if (o.isMesh && !starMats.includes(o.material)) starMats.push(o.material); });
+for (const m of starMats) if (m.metalness > 0.5) {  // the gold catches the room's firelight, and keeps a little warmth of its own
+  m.envMapIntensity = 2.6;
+  m.color.multiplyScalar(1.25);
+  m.emissive.set(0xffb85a); m.emissiveIntensity = Math.max(m.emissiveIntensity, 0.09);
+  if (m.emissiveMap) m.emissiveMap = null, m.needsUpdate = true;
+}
+const starBase = starMats.map(m => m.emissiveIntensity);
 const bulbMats = [];
 tree.getObjectByName('FairyLights').traverse(o => { if (o.isMesh && o.material.emissiveIntensity > 1) bulbMats.push(o.material); });
 const bulbBase = bulbMats.map(m => m.emissiveIntensity);
@@ -133,6 +144,11 @@ const fireLight = new THREE.PointLight(0xff7a30, 4, 0, 1.8);
 fireLight.position.copy(FIRE).add(new THREE.Vector3(0, 0.45, 0.95));
 scene.add(fireLight);
 const treeGlow = new THREE.PointLight(0xffb066, 1.6, 0, 1.9);
+for (const n of ['Anchor_Sconce_0', 'Anchor_Sconce_1']) {  // soft local glow from the wall oil lamps
+  if (!cabin.getObjectByName(n)) continue;
+  const l = new THREE.PointLight(0xffa050, 0.35, 2.2, 2);
+  l.position.copy(anchor(n)); scene.add(l);
+}
 treeGlow.position.copy(tree.position).add(new THREE.Vector3(0, 1.1, 0.25));
 scene.add(treeGlow);
 const moon = new THREE.DirectionalLight(0x9db4ff, 0.45);
@@ -238,6 +254,7 @@ const candleFlames = [0, 1, 2].map(i => {
 
 // ------------------------------------------------------------------ snow beyond the window
 const WIN = anchor('Anchor_Window');
+const win = createWindowFinale({ scene, cabin, loader: gltfLoader, WIN, reduceMotion });
 const snow = particles(small ? 900 : 1800, (i, p, o) => {
   p[o] = WIN.x + (Math.random() - .5) * 9; p[o + 1] = Math.random() * 7; p[o + 2] = WIN.z - 0.3 - Math.random() * 6.5;
 }, new THREE.ShaderMaterial({
@@ -479,7 +496,6 @@ function focusOn(worldPos, hold = false) {
 
 // ------------------------------------------------------------------ finale: the wishes take flight
 const finale = { on: false, t0: 0, motes: null };
-const FINAL_CAM = new THREE.Vector3(-1.25, 1.45, 3.5);
 function buildMotes() {
   // one light per wish (plus some from the fairy lights) rising through the cabin, out the window, into the sky
   const sources = hung.map(h => treeRoot.localToWorld(new THREE.Vector3().setFromMatrixPosition(finalMatrix(h.slot, h.v, tmp.M))));
@@ -489,9 +505,7 @@ function buildMotes() {
     const sw = (Math.random() - .5) * 0.9;
     const p1 = p0.clone().add(new THREE.Vector3(sw, 0.9 + Math.random() * 0.7, sw * .5));
     const p2 = WIN.clone().add(new THREE.Vector3((Math.random() - .5) * 1.3, (Math.random() - .5) * 1.4, -0.2));
-    // settle in the sky where the final camera sees them through the window
-    const ray = p2.clone().sub(FINAL_CAM).normalize();
-    const p3 = FINAL_CAM.clone().addScaledVector(ray, (-9.2 - FINAL_CAM.z) / ray.z).add(new THREE.Vector3(0, Math.random() * 0.8, 0));
+    const p3 = win.starAt();  // settle as stars round the opening in the clouds
     seed[i] = Math.random();
     return { p0, p1, p2, p3, delay: (p0.y / 3) * 2.5 + Math.random() * 2.5, dur: 6 + Math.random() * 3 };
   });
@@ -514,22 +528,30 @@ function bez(a, b, c, d, t, out) {
   const u = 1 - t;
   return out.set(0, 0, 0).addScaledVector(a, u * u * u).addScaledVector(b, 3 * u * u * t).addScaledVector(c, 3 * u * t * t).addScaledVector(d, t * t * t);
 }
-function startFinale() {
+function startFinale(skip = 0) {  // skip: seconds to jump ahead (rehearsal: ?finale=20)
   if (finale.on) return;
   finale.on = true;
-  finale.t0 = performance.now();
+  finale.t0 = performance.now() - skip * 1000;
   clearTimeout(returnTimer);
   controls.enabled = false;
   controls.autoRotate = false;
+  Object.assign(controls, { minPolarAngle: 0, maxPolarAngle: Math.PI, minDistance: 0, maxDistance: Infinity, minAzimuthAngle: -Infinity, maxAzimuthAngle: Infinity });  // the finale camera looks up at Santa and the sky
   finale.motes = buildMotes();
-  moveCamera(new THREE.Vector3(0.2, 1.45, 4.6), new THREE.Vector3(-0.4, 1.7, -0.8), 3000);
-  setTimeout(() => moveCamera(FINAL_CAM, new THREE.Vector3(WIN.x, WIN.y + 0.5, WIN.z - 2), 7000), 6500);
-  ui.showFinale(reduceMotion ? 1500 : 14500);
+  win.start();
+  if (reduceMotion) moveCamera(win.SKY.pos, win.SKY.target);
+  else {
+    moveCamera(new THREE.Vector3(0.2, 1.45, 4.6), new THREE.Vector3(-0.4, 1.7, -0.8), 3000);
+    const at = (sec, fn) => sec >= skip ? setTimeout(fn, (sec - skip) * 1000) : fn(0);
+    at(5.5, (d = 5500) => moveCamera(win.CLOSE.pos, win.CLOSE.target, d));  // up to the window as Santa arrives
+    at(FT.sky, (d = 4500) => moveCamera(win.SKY.pos, win.SKY.target, d));  // then up to the sky
+  }
+  ui.showFinale(reduceMotion ? 1500 : Math.max(0, FT.card - skip) * 1000);
 }
 function stepFinale(now) {
   const t = (now - finale.t0) / 1000;
+  win.step(t);
   const ign = Math.min(1, t / 2.5);
-  starMat.emissiveIntensity = 0.3 + 9 * ign * ign;
+  starMats.forEach((m, i) => { m.emissiveIntensity = starBase[i] * (1 + 14 * ign * ign); });
   starLight.intensity = 6 * ign;
   const glow = Math.min(1, Math.max(0, (t - 1.5) / 3));
   for (const m of wishMats) {  // every ornament glows in its own colour, warmed toward gold
@@ -688,6 +710,7 @@ function frame() {
   const now = performance.now();
   const t = clock.getElapsedTime();
   uTime.value = t;
+  win.tick(t);
   // fire light flicker; fairy lights breathe very gently
   fireLight.intensity = reduceMotion ? 4 : 4 + 1.1 * noise1(t);
   for (let i = 0; i < bulbMats.length; i++) bulbMats[i].emissiveIntensity = bulbBase[i] * (reduceMotion ? 1 : 0.9 + 0.1 * Math.sin(t * 0.8 + i * 2.1));
@@ -718,6 +741,10 @@ function frame() {
     if (k >= 1) turn = null;
   }
   starNode.rotation.y = starYaw - tree.rotation.y;  // the topper always faces the room
+  if (!finale.on && !reduceMotion) {  // the light inside the star breathes very slightly
+    const sh = 1 + 0.06 * Math.sin(t * 1.1) + 0.04 * Math.sin(t * 2.9 + 1.7);
+    starMats.forEach((m, i) => { m.emissiveIntensity = starBase[i] * sh; });
+  }
   const dt = Math.min(0.05, (now - (frame.last || now)) / 1000); frame.last = now;
   stepChair(dt);
   stepDog(t, now);
@@ -727,7 +754,7 @@ function frame() {
 }
 
 if (import.meta.env.DEV) {  // QC hooks: ?cam=x,y,z&target=x,y,z and window.__qc in the console
-  window.__qc = { THREE, scene, camera, controls, renderer, tree, cabin, variants, startFinale, bloom, composer };
+  window.__qc = { THREE, scene, camera, controls, renderer, tree, cabin, variants, startFinale, bloom, composer, finale };
   if (qs.get('cam')) { camera.position.fromArray(qs.get('cam').split(',').map(Number)); controls.autoRotate = false; }
   if (qs.get('target')) controls.target.fromArray(qs.get('target').split(',').map(Number));
 }
@@ -739,4 +766,5 @@ renderer.setAnimationLoop(frame);
 loader.progress(1, 'ready');
 await loader.finish();
 markReady();
-if (qs.has('finale')) setTimeout(startFinale, 1500);
+win.load();  // Santa only appears in the finale: fetch him after the room is up
+if (qs.has('finale')) setTimeout(() => startFinale(+qs.get('finale') || 0), 1500);

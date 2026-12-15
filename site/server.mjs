@@ -1,6 +1,7 @@
 // IKONS Christmas 2026: wish-tree backend.
 //
-// Zero dependencies, Node >= 20. One file: JSON API, admin pages, static file server for dist/.
+// Zero dependencies, Node >= 22.13 (built-in node:sqlite). One file: JSON API, admin pages, static
+// file server for dist/. Every wish is stored in DATA_DIR/wishes.db (SQLite).
 //
 //   node server.mjs                 PORT, ADMIN_PASSWORD, DATA_DIR, TRUST_PROXY from the environment
 //   import { createServer } ...     for tests (see server.test.mjs)
@@ -9,10 +10,11 @@
 // The public API exposes which ornament variant hangs in which slot, and when.
 
 import http from 'node:http';
-import { createReadStream, existsSync } from 'node:fs';
+import { createReadStream, chmodSync, existsSync, readFileSync, renameSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import crypto from 'node:crypto';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -199,18 +201,32 @@ async function loadSalt(dataDir) {
   return salt;
 }
 
-async function loadWishes(file) {
-  let raw;
-  try {
-    raw = await fs.readFile(file, 'utf8');
-  } catch (err) {
-    if (err.code === 'ENOENT') return [];
-    throw err;
+// One SQLite file holds every wish. WAL + synchronous=FULL: a committed wish survives a crash or power cut.
+// A wishes.json from the old file store is imported once, then renamed to wishes.json.imported.
+function openWishDb(dataDir) {
+  const db = new DatabaseSync(path.join(dataDir, 'wishes.db'));
+  chmodSync(path.join(dataDir, 'wishes.db'), 0o600); // wish text is private: owner-only
+  db.exec(`PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;
+    CREATE TABLE IF NOT EXISTS wishes (
+      n INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, slot INTEGER NOT NULL UNIQUE,
+      variant TEXT NOT NULL, text TEXT NOT NULL, at TEXT NOT NULL, ip_hash TEXT NOT NULL)`);
+  const insert = db.prepare('INSERT INTO wishes (id, slot, variant, text, at, ip_hash) VALUES (?, ?, ?, ?, ?, ?)');
+  const legacy = path.join(dataDir, 'wishes.json');
+  if (existsSync(legacy)) {
+    const old = JSON.parse(readFileSync(legacy, 'utf8')); // corrupt file: stop rather than lose it
+    if (!Array.isArray(old)) throw new Error(`${legacy} must contain a JSON array`);
+    db.exec('BEGIN');
+    for (const w of old) insert.run(w.id, w.slot, w.variant, w.text, w.at, w.ipHash || '');
+    db.exec('COMMIT');
+    renameSync(legacy, legacy + '.imported');
   }
-  // A corrupt file stops the server rather than being silently overwritten with an empty list.
-  const data = JSON.parse(raw);
-  if (!Array.isArray(data)) throw new Error(`${file} must contain a JSON array`);
-  return data;
+  const all = () => db.prepare('SELECT id, slot, variant, text, at, ip_hash AS ipHash FROM wishes ORDER BY n').all();
+  return {
+    db,
+    all,
+    add: (w) => insert.run(w.id, w.slot, w.variant, w.text, w.at, w.ipHash),
+    remove: (id) => db.prepare('DELETE FROM wishes WHERE id = ?').run(id),
+  };
 }
 
 // Prefer the built copy (what the browser actually loads), fall back to the source copy.
@@ -252,10 +268,10 @@ export async function createServer({
   distDir = path.resolve(distDir);
   await fs.mkdir(dataDir, { recursive: true });
 
-  const wishesFile = path.join(dataDir, 'wishes.json');
   const positions = await loadPositions(positionsPath);
   const salt = await loadSalt(dataDir);
-  let wishes = await loadWishes(wishesFile); // in-memory source of truth, replaced only after a successful write
+  const store = openWishDb(dataDir);
+  let wishes = store.all(); // in-memory mirror of the database, replaced only after a successful write
 
   const adminDigest = adminPassword ? sha256(adminPassword) : null;
   if (!adminPassword && log) console.warn('[ikons] ADMIN_PASSWORD is not set: /admin is disabled (503).');
@@ -265,15 +281,13 @@ export async function createServer({
   const sweeper = setInterval(() => (wishLimiter.sweep(), authLimiter.sweep()), 5 * 60_000);
   sweeper.unref();
 
-  // Every mutation runs on this one chain, so two requests can never pick the same slot or
-  // overwrite each other's file write.
+  // Every mutation runs on this one chain, so two requests can never pick the same slot.
   let writeChain = Promise.resolve();
   const enqueue = (task) => {
     const run = writeChain.then(task);
     writeChain = run.catch(() => {});
     return run;
   };
-  const persist = (list) => writeFileAtomic(wishesFile, JSON.stringify(list, null, 2) + '\n');
 
   const clientIp = (req) => {
     if (trustProxy) {
@@ -383,9 +397,8 @@ export async function createServer({
         throw httpError(409, somethingFits ? MSG.doesNotFit : MSG.treeFull);
       }
       const wish = { id: crypto.randomUUID(), slot: slot.id, variant: variant.name, text, at: new Date().toISOString(), ipHash: hash };
-      const next = [...wishes, wish];
-      await persist(next);
-      wishes = next;
+      store.add(wish);
+      wishes = [...wishes, wish];
       return wish;
     });
     sendJson(res, 201, { slot: wish.slot, variant: wish.variant, at: wish.at });
@@ -437,9 +450,8 @@ export async function createServer({
       const removed = await enqueue(async () => {
         const target = wishes.find((w) => w.id === id);
         if (!target) return null;
-        const next = wishes.filter((w) => w !== target);
-        await persist(next);
-        wishes = next;
+        store.remove(id);
+        wishes = wishes.filter((w) => w !== target);
         return target;
       });
       if (!removed) throw httpError(404, 'No wish with that id.');
@@ -709,7 +721,7 @@ ${rows}
   });
 
   server.flush = () => writeChain;
-  server.on('close', () => clearInterval(sweeper));
+  server.on('close', () => { clearInterval(sweeper); writeChain.then(() => store.db.close()); });
   return server;
 }
 
