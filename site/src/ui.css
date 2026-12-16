@@ -896,3 +896,16 @@
 .ik-reader-nav:hover { background: color-mix(in oklch, var(--gold) 18%, transparent); }
 .ik-reader-nav:focus-visible { outline: 2px solid var(--paper-ink); outline-offset: 2px; }
 @media (prefers-reduced-motion: reduce) { .ik-reader-paper { animation: none; } }
+
+/* ================================================================ copyright line, bottom-right */
+.ik-credit {
+  position: fixed;
+  right: max(clamp(1rem, 3.2vw, 3.5rem), env(safe-area-inset-right));
+  bottom: max(0.6rem, calc(env(safe-area-inset-bottom) + 0.4rem));
+  z-index: var(--z-ui);
+  pointer-events: none;
+  font: 400 0.72rem/1.2 var(--font-body);
+  color: var(--snow-dim);
+  opacity: 0.75;
+  text-shadow: var(--halo);
+}
